@@ -845,7 +845,8 @@ export class Assistant {
       if (remaining) this.controls.housekeeping.collected(m.message_id);
       else this.controls.housekeeping.submitted(m.message_id);
       await this.controls.receipt(remaining ? `Saved your answer. ${remaining} more ${remaining === 1 ? 'question needs' : 'questions need'} an answer before I can pass them along.` : 'Got it, I have passed your answer along.');
-      await this.controls.flush();
+      await this.controls.flushCleanup();
+      void this.controls.flush().catch(() => {});
       return;
     }
     if (this.controls.inbox.data.panels[replyId]) {

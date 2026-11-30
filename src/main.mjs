@@ -15,12 +15,13 @@ import { ContextSync } from './context.mjs';
 import { readLifecycleEvents } from './lifecycle.mjs';
 import { DesktopTools } from './desktop-tools.mjs';
 import { DesktopMonitor } from './desktop.mjs';
+import { WindowsPresence } from './windows-presence.mjs';
 
 if (process.platform !== 'win32') process.umask(0o077);
 const root = dirname(dirname(fileURLToPath(import.meta.url)));
 const local = join(root, '.local');
 mkdirSync(local, { recursive: true });
-let instance, rpc, telegram, assistant, desktop, desktopTools, watcher, contextTimer, desktopTimer, typingTimer, eventWatcher, eventDebounce, stopping = false;
+let instance, rpc, telegram, assistant, desktop, desktopTools, windowsPresence, watcher, contextTimer, desktopTimer, typingTimer, eventWatcher, eventDebounce, stopping = false;
 const healthFile = join(local, 'health.json');
 const stopRequested = () => hasStopRequest(join(local, 'stop.json'), instance.nonce, join(local, 'paused.json'));
 const health = data => writeFileSync(healthFile, JSON.stringify({ ...data, pid: process.pid, at: new Date().toISOString() }));
@@ -28,7 +29,9 @@ async function stop() {
   if (stopping) return;
   stopping = true;
   assistant?.beginShutdown();
+  try { assistant?.controls.activity.refresh(); } catch { /* Advisory presence cannot block shutdown. */ }
   desktop?.close(); desktopTools?.close();
+  windowsPresence?.close();
   clearInterval(watcher);
   clearInterval(contextTimer);
   clearInterval(desktopTimer);
@@ -46,6 +49,7 @@ async function stop() {
   assistant?.close();
   rpc?.close();
   await Promise.allSettled([assistant?.serial, desktop?.inflight, assistant?.controls.flushing, assistant?.controls.cleanupPending, assistant?.controls.heldPending].filter(Boolean));
+  await Promise.allSettled([...(assistant?.controls.pendingDeliveries || [])]);
   instance?.release();
   health({ status: 'stopped' });
 }
@@ -102,6 +106,12 @@ try {
   // may precede many tool events produced while the listener was unavailable.
   assistant.controls.activity.loadEvents = () => readLifecycleEvents(eventsFolder, { limit: 500 });
   assistant.controls.activity.excludeThreadIds = ownedIds;
+  windowsPresence = new WindowsPresence({ onSample: sample => assistant.controls.activity.noteWindowsInput(sample.lastUnlockedInputAt) });
+  assistant.controls.activity.readPresence = () => windowsPresence.read();
+  assistant.controls.activity.waitForPresence = at => windowsPresence.after(at);
+  await windowsPresence.start();
+  if (rpc.closed || stopping) throw new Error('Native connection closed while initializing Windows activity.');
+  if (stopRequested()) { await stop(); process.exit(0); }
   assistant.controls.activity.refresh();
   desktop.scan().then(() => assistant.controls.introduce()).catch(()=>{});
   const publishHealth = () => health({ status: 'running', botUsername: bot.username, paired: Boolean(store.data.owner),

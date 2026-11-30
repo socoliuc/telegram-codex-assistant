@@ -475,6 +475,16 @@ export class DesktopMonitor {
       this.inbox.resolve(item, 'Continued in Codex.');
     }
     if (needsAttention(item) && needsAttention(route)) seen?.add(item.id);
+    if (item.kind === 'input' && !item.route?.direct && isOpen(item) && Boolean(item.nativePriorityDeferred) !== !deliver) {
+      if (deliver) delete item.nativePriorityDeferred;
+      else {
+        item.nativePriorityDeferred = true;
+        if (item.delivery === 'preparing') {
+          delete item.deliveryClaim; item.delivery = 'held'; this.store.data.notices[id] = 'held';
+        }
+      }
+      this.store.save();
+    }
     // A native waiting form can take notification priority without resolving
     // an earlier, still-unanswered async question in the same turn.
     if (!deliver || !isOpen(item)) return item;
@@ -482,16 +492,37 @@ export class DesktopMonitor {
       if (item.delivery === 'pending') { item.delivery = this.store.data.notices[id]; this.store.save(); }
       return item;
     }
-    this.store.data.notices[id] = 'sending'; this.store.save();
+    const preparing = this.controls?.activity?.mode === 'auto' && !item.route?.direct;
+    if (preparing) item.delivery = 'preparing';
+    if (item.kind === 'completion' && item.automaticCompletion === undefined) {
+      if (preparing) item.automaticCompletion = true;
+      else if (this.controls?.activity?.mode === 'always' || item.route?.direct) item.automaticCompletion = false;
+    }
+    this.store.data.notices[id] = preparing ? 'preparing' : 'sending'; this.store.save();
     const safeRoute = item.route;
     try {
       const record = message => {
         this.store.data.desktopReplies[String(message.message_id)] = safeRoute; this.store.save();
       };
-      if (this.controls) await this.controls.notify(item, undefined, record);
+      if (this.controls) {
+        let signalPreparation;
+        const preparation = new Promise(resolve => { signalPreparation = resolve; });
+        const delivery = this.controls.notify(item, undefined, record, { onPreparing: signalPreparation });
+        const detached = item.delivery === 'preparing' || await Promise.race([
+          delivery.then(() => false), preparation.then(() => true)
+        ]);
+        if (detached) {
+          // Presence preparation must not hold discovery or direct reply reads.
+          this.controls.trackDelivery(item, delivery);
+          return item;
+        }
+      }
       else { await this.send(redact(text), undefined, undefined, record); item.delivery = 'delivered'; }
       this.store.data.notices[id] = item.delivery;
-    } catch { this.store.data.notices[id] = item.delivery = 'unknown'; }
+    } catch {
+      if (!this.controls) item.delivery = 'unknown';
+      this.store.data.notices[id] = item.delivery;
+    }
     this.store.save();
     return item;
   }

@@ -30,6 +30,10 @@ On a CLI-only installation, add your project folders to give **Auto** destinatio
 
 ## The controls
 
+On Windows, Automatic alerts wait until 30 minutes without keyboard or mouse
+input across apps. Work completed during that active period stays in Updates
+without being pushed later. [Automatic notification behavior](docs/automatic-notifications.md)
+
 | Control | What it does |
 | --- | --- |
 | **Home** · `/menu` | Shows the current destination and cancels a pending one-message reply. |

@@ -31,6 +31,11 @@ Review and trust the added hooks in Codex. Start a normal desktop turn so a hook
 
 ## Start automatically
 
+Automatic alerts use input across Windows apps and resume after 30 minutes idle.
+Completed work from the active period stays in Updates without a later push.
+See [Automatic notifications](automatic-notifications.md) for lock behavior,
+fallbacks and the separate 30-minute notification freshness cutoff.
+
 After pairing, run this command if you want the listener to start when Codex is open:
 
 ```powershell

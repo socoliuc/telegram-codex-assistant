@@ -29,6 +29,9 @@ export class Controls {
     this.housekeeping = new Housekeeping(this);
     this.history = new ChatHistory(assistant.store, () => this.inbox.now());
     this.activity = new ActivityGate(this.inbox);
+    this.preparingClaims = new Set();
+    this.pendingDeliveries = new Set();
+    this.activity.beforeModeChange = () => this.retireAutomaticCompletions();
     this.openSerial = Promise.resolve();
   }
   get store() { return this.a.store; }
@@ -207,6 +210,7 @@ export class Controls {
     return renderAttachedImages(`${alertHeading(item, submitted ? 'Answer sent' : 'Question')}\n\n${questions}\n\n${footer}${media}${skipped}`, item.mediaDelivery?.sources || []);
   }
   record(item, message, metadata = {}) {
+    const { choiceSignature, ...storedMetadata } = metadata;
     const id = String(message.message_id);
     this.history.record(message);
     item.notificationMessages ||= {};
@@ -215,7 +219,7 @@ export class Controls {
     item.messageIds = [...new Set([...(item.messageIds || []), id])].slice(-20);
     if (item.choiceQuestions?.some(q => q.options.length) && !item.mediaMessageIds?.includes(id)) {
       item.choiceMarkup ||= {};
-      item.choiceMarkup[id] = { ...metadata, signature: JSON.stringify([this.buttons(item), this.questionText(item)]) };
+      item.choiceMarkup[id] = { ...storedMetadata, signature: choiceSignature ?? JSON.stringify([this.buttons(item), this.questionText(item)]) };
     }
     if (item.source === 'desktop') {
       this.store.data.desktopReplies ||= {};
@@ -228,30 +232,99 @@ export class Controls {
     this.store.save();
   }
   suppressOld(item) {
-    if (!this.activity.tooOld(item)) return false;
-    item.delivery = 'inbox'; item.ageSuppressedAt ||= this.inbox.now();
+    const automatic = item.automaticCompletion === undefined ? this.activity.mode === 'auto' : item.automaticCompletion === true;
+    const activeCompletion = this.activity.completedWhileActive(item, automatic);
+    const aged = this.activity.tooOld(item) && (item.kind !== 'completion' || item.automaticCompletion !== false);
+    if (!activeCompletion && !aged) return false;
+    if (item.kind === 'completion' && item.delivery === 'digest' && !item.digestWindowUsedAt && isVisible(item) && this.inbox.policy(item) !== 'inbox' &&
+        Number.isFinite(item.digestAt) && item.digestAt > 0)
+      item.retiredDigestAt = Math.min(item.retiredDigestAt || Infinity, item.digestAt);
+    item.delivery = 'inbox';
+    delete item.deliveryClaim;
+    if (activeCompletion) item.presenceSuppressedAt ||= this.inbox.now();
+    else item.ageSuppressedAt ||= this.inbox.now();
     this.store.data.notices[item.key] = 'inbox'; this.store.save(); return true;
   }
-  async notify(item, keyboard, onDelivered, { heldRelease = false, reminder = false } = {}) {
+  retiredDigestDeadline(consumeThrough = 0) {
+    let deadline = Infinity;
+    // A deadline is valid only while its originating item remains eligible.
+    // Older timestamp-only metadata cannot establish that ownership.
+    delete this.inbox.data.retiredDigestAt;
+    for (const item of Object.values(this.inbox.data.items)) if (Number.isFinite(item.retiredDigestAt) && item.retiredDigestAt > 0) {
+      if (item.retiredDigestAt <= consumeThrough || item.digestWindowUsedAt || !isVisible(item) || this.inbox.policy(item) === 'inbox') delete item.retiredDigestAt;
+      else deadline = Math.min(deadline, item.retiredDigestAt);
+    }
+    return Number.isFinite(deadline) ? deadline : 0;
+  }
+  retireAutomaticCompletions() {
+    let marked = false;
+    for (const item of Object.values(this.inbox.data.items)) if (item.kind === 'completion' &&
+      ['pending', 'held', 'preparing', 'digest'].includes(item.delivery)) {
+      if (this.activity.mode === 'auto' && item.source === 'desktop' && !item.route?.direct && item.automaticCompletion === undefined) {
+        item.automaticCompletion = true; marked = true;
+      }
+      const active = this.activity.completedWhileActive(item, item.automaticCompletion === undefined ? this.activity.mode === 'auto' : item.automaticCompletion === true);
+      const expiredWindow = item.delivery === 'digest' && item.digestAt <= this.inbox.now() &&
+        item.automaticCompletion !== false && this.activity.tooOld(item);
+      if (active || expiredWindow) this.suppressOld(item);
+    }
+    if (marked) this.store.save();
+  }
+  trackDelivery(item, pending) {
+    const tracked = (async () => {
+      try { await pending; } catch { /* notify already preserved its uncertain outcome. */ }
+      finally {
+        this.store.data.notices[item.key] = item.delivery;
+        try { this.store.save(); } catch { /* A later store operation can retry persistence. */ }
+      }
+    })();
+    this.pendingDeliveries.add(tracked);
+    void tracked.then(() => this.pendingDeliveries.delete(tracked));
+  }
+  async notify(item, keyboard, onDelivered, { heldRelease = false, reminder = false, onPreparing } = {}) {
     this.activity.refresh();
+    if (item.source === 'desktop' && item.kind === 'completion' && item.automaticCompletion === undefined) {
+      if (this.activity.mode === 'auto' && !item.route?.direct) item.automaticCompletion = true;
+      else if (this.activity.mode === 'always' || item.route?.direct) item.automaticCompletion = false;
+    }
     if (this.suppressOld(item)) return;
-    if (this.activity.blocks(item)) {
+    if (item.nativePriorityDeferred || this.activity.blocks(item)) {
       item.delivery = 'held'; item.heldAt ||= this.inbox.now(); this.store.save(); return;
     }
     const policy = this.inbox.policy(item);
     if (['digest', 'inbox'].includes(policy)) {
       item.delivery = policy; item.digestAt = this.inbox.now() + 60 * 60_000; this.store.save(); return;
     }
+    const preparing = (this.activity.mode === 'auto' || item.automaticCompletion) && item.source === 'desktop' && !item.route?.direct;
+    if (preparing && this.preparingClaims.size >= 4) {
+      item.delivery = 'held'; item.heldAt ||= this.inbox.now();
+      this.store.data.notices[item.key] = 'held'; this.store.save(); return;
+    }
     const claim = randomBytes(8).toString('hex');
-    item.deliveryClaim = claim; item.delivery = 'sending'; this.store.save();
+    item.deliveryClaim = claim;
+    item.delivery = preparing ? 'preparing' : 'sending';
+    this.store.data.notices[item.key] = item.delivery; this.store.save();
+    this.preparingClaims.add(claim);
+    const automaticCompletion = item.automaticCompletion;
+    let recoverable = item.delivery === 'preparing', sendAttempted = false;
     const brief = item.source === 'desktop' && !needsAttention(item) && this.inbox.data.settings.detail === 'brief';
     try {
+      if (recoverable) onPreparing?.();
       await this.sendItem(item, '', keyboard || this.buttons(item), (message, metadata) => {
         this.record(item, message, metadata); onDelivered?.(message);
-      }, { silent: policy === 'silent', brief, proactive: true, heldRelease, reminder, claim });
+      }, { silent: policy === 'silent', brief, proactive: true, heldRelease, reminder, claim,
+        automatic: this.activity.mode === 'auto' || item.automaticCompletion === true,
+        onPreparing: () => { recoverable = true; onPreparing?.(); }, onAttempt: () => { sendAttempted = true; } });
       if (item.deliveryClaim === claim && item.delivery === 'sending') item.delivery = 'delivered';
-    } catch (e) { if (item.deliveryClaim === claim) item.delivery = 'unknown'; throw e; }
-    finally { this.store.save(); }
+    } catch (e) {
+      if (item.deliveryClaim === claim) {
+        item.delivery = recoverable && !sendAttempted ? 'preparing' : 'unknown';
+        if (recoverable && !sendAttempted && automaticCompletion !== undefined) item.automaticCompletion = automaticCompletion;
+        this.store.data.notices[item.key] = item.delivery;
+      }
+      throw e;
+    }
+    finally { this.preparingClaims.delete(claim); this.store.save(); }
   }
   async item(id) {
     this.clearReplyDestination();
@@ -262,7 +335,7 @@ export class Controls {
     // different conversation while leaving an old reply route on its message.
     // An explicit attempt also retires held delivery. Persist its claim before
     // awaiting Telegram so catch-up cannot replay a successful or uncertain send.
-    const held = item.delivery === 'held' || (item.delivery === 'sending' && item.deliveryClaim);
+    const held = ['held', 'preparing'].includes(item.delivery) || (item.delivery === 'sending' && item.deliveryClaim);
     const claim = held ? randomBytes(8).toString('hex') : null;
     if (held) { item.deliveryClaim = claim; item.delivery = 'sending'; this.store.data.notices[item.key] = 'sending'; this.store.save(); }
     try {
@@ -301,57 +374,99 @@ export class Controls {
     } catch (error) { if (held && item.deliveryClaim === claim) item.delivery = 'unknown'; throw error; }
     finally { if (held && item.deliveryClaim === claim) { this.store.data.notices[item.key] = item.delivery; this.store.save(); } }
   }
-  async sendItem(item, status, keyboard, record, { silent = false, brief = false, proactive = false, heldRelease = false, reminder = false, claim, replyPrompt = false } = {}) {
-    const source = item.imageSource || '';
-    const display = this.forDisplay(item);
-    let prepared, body = alertBody(display), renderedSource = source;
+  async sendItem(item, status, keyboard, record, { silent = false, brief = false, proactive = false, heldRelease = false, reminder = false, claim, replyPrompt = false, automatic = false, onPreparing, onAttempt } = {}) {
+    const renderedItem = proactive ? item : structuredClone(item);
+    const source = renderedItem.imageSource || '';
+    const initialDisplay = this.forDisplay(renderedItem);
+    let prepared, renderedSource = source;
     const replyTo = proactive ? item.route?.telegramReplyTo || this.store.data.jobs[item.jobId]?.telegramReplyTo : undefined;
     const chatReply = replyTo && item.kind === 'completion' && source && !status;
-    if (chatReply && item.source === 'desktop') body = (display.displayLabel || item.label) + '\n\n' + source;
     const attempted = () => ['sending', 'delivered', 'unknown', 'partial'].includes(item.mediaDelivery?.status);
     const pauseSensitive = reminder || (item.source === 'desktop' && !item.route?.direct);
-    const maySend = proactive ? () => !item.questionPageMissing && (!pauseSensitive || this.activity.mode !== 'paused') : undefined;
+    const automaticCompletion = item.kind === 'completion' && item.automaticCompletion === true;
+    const maySend = proactive ? () => !item.questionPageMissing && (!pauseSensitive ||
+      (item.deliveryClaim === claim && !item.nativePriorityDeferred && isVisible(item) && (item.imageSource || '') === source &&
+        this.activity.mode !== 'paused' && !this.activity.blocks(item) &&
+        (!automaticCompletion || !this.activity.completedWhileActive(item, true)))) : undefined;
     if (item.kind !== 'approval' && !attempted() && imageReferences(source).length) {
       const job = this.store.data.jobs[item.jobId];
       let roots = item.source === 'desktop' ? item.route?.imageRoots || item.imageRoots : job?.imageRoots || job?.roots;
-      if (!roots?.length && !display.allowedImageRoots && item.source === 'desktop' && this.a.desktop && item.route?.threadId) {
+      if (!roots?.length && !initialDisplay.allowedImageRoots && item.source === 'desktop' && this.a.desktop && item.route?.threadId) {
         try {
           const current = await this.a.desktop.tools.read(item.route.threadId, item.route.hostId);
           if (current.thread?.id === item.route.threadId && current.thread.cwd) roots = [current.thread.cwd];
         } catch { /* Text remains deliverable when the source directory is unavailable. */ }
       }
-      prepared = await prepareImages(source, roots || [], { currentRoots: display.allowedImageRoots });
-      item.imageSkipped = prepared.skipped;
+      prepared = await prepareImages(source, roots || [], { currentRoots: initialDisplay.allowedImageRoots });
       renderedSource = prepared.text;
     }
-    if (attempted()) renderedSource = renderAttachedImages(source, item.mediaDelivery.sources || []);
-    const sourceStart = source ? body.lastIndexOf(source) : -1;
-    if (sourceStart >= 0) body = body.slice(0, sourceStart) + displayMessage(renderedSource) + body.slice(sourceStart + source.length);
-    const questionText = this.questionText(item);
-    if (questionText) body = renderAttachedImages(questionText, prepared?.sources || item.mediaDelivery?.sources || []);
-    if (brief && !chatReply && body.length > 800) body = body.slice(0, 700) + '\n\nTap Open & reply for the full update.';
-    if (!questionText && prepared?.skipped) body += `\n\n${prepared.skipped} ${prepared.skipped === 1 ? 'image could' : 'images could'} not be attached. See the original reply in Codex.`;
-    if (!questionText) body += mediaDeliveryNote(item);
-    const text = body + (questionText ? '' : status) + (replyPrompt ? '\n\nType your reply here, or tap Home to cancel.' : '');
     // Preparation can await image files or native source metadata. Recheck
-    // activity before sending in case the owner returned to Codex meanwhile.
+    // activity before sending in case the owner returned to Windows meanwhile.
     if (proactive) {
+      if ((automatic || this.activity.mode === 'auto') && item.source === 'desktop' && !item.route?.direct) {
+        if (item.deliveryClaim !== claim) return [];
+        if (item.delivery !== 'preparing') {
+          onPreparing?.();
+          if (this.preparingClaims.size > 4) {
+            item.delivery = 'held'; item.heldAt ||= this.inbox.now();
+            this.store.data.notices[item.key] = 'held'; this.store.save(); return [];
+          }
+          item.delivery = 'preparing'; this.store.data.notices[item.key] = 'preparing'; this.store.save();
+        }
+        await this.activity.refreshAfter(this.inbox.now());
+      }
       if (item.deliveryClaim !== claim) return []; // Explicit Details took over this attempt.
       this.activity.refresh();
       if (!isVisible(item)) {
         item.delivery = 'inbox'; this.store.save(); return [];
       }
       if (this.suppressOld(item)) return [];
+      if (pauseSensitive && (item.imageSource || '') !== source) {
+        // Discovery replaced this revision while preparation was pending.
+        // No API attempt occurred; retry current text and images together.
+        onPreparing?.();
+        delete item.imageSkipped;
+        item.delivery = 'preparing'; this.store.data.notices[item.key] = 'preparing'; this.store.save(); return [];
+      }
       if (this.a.stopping || this.activity.blocks(item) || maySend?.() === false || (heldRelease &&
           (this.inbox.now() - item.observedAt >= 120_000 || item.snoozedUntil > this.inbox.now()))) {
         item.delivery = 'held'; item.heldAt ||= this.inbox.now(); this.store.save(); return [];
       }
+      const currentPolicy = this.inbox.policy(item);
+      if (['inbox', 'digest'].includes(currentPolicy)) {
+        item.delivery = currentPolicy;
+        if (currentPolicy === 'digest') item.digestAt ||= this.inbox.now() + 60 * 60_000;
+        this.store.save(); return [];
+      }
+      silent = currentPolicy === 'silent';
       if (chatReply) keyboard = { inline_keyboard: [[homeButton]] };
       else if (item.source === 'desktop') keyboard = this.buttons(item);
     }
+    // Render from one state after all preparation waits. Preserve this exact
+    // question snapshot even if a source update arrives during the API request.
+    if (prepared) item.imageSkipped = renderedItem.imageSkipped = prepared.skipped;
+    const display = this.forDisplay(renderedItem);
+    let body = chatReply && item.source === 'desktop' ? (display.displayLabel || item.label) + '\n\n' + source : alertBody(display);
+    if (attempted()) renderedSource = renderAttachedImages(source, item.mediaDelivery.sources || []);
+    const sourceStart = source ? body.lastIndexOf(source) : -1;
+    if (sourceStart >= 0) body = body.slice(0, sourceStart) + displayMessage(renderedSource) + body.slice(sourceStart + source.length);
+    const questionText = this.questionText(renderedItem);
+    const choiceSignature = questionText ? JSON.stringify([this.buttons(renderedItem), questionText]) : undefined;
+    if (questionText) body = renderAttachedImages(questionText, prepared?.sources || item.mediaDelivery?.sources || []);
+    if (brief && !chatReply && body.length > 800) body = body.slice(0, 700) + '\n\nTap Open & reply for the full update.';
+    if (!questionText && prepared?.skipped) body += `\n\n${prepared.skipped} ${prepared.skipped === 1 ? 'image could' : 'images could'} not be attached. See the original reply in Codex.`;
+    if (!questionText) body += mediaDeliveryNote(renderedItem);
+    const text = body + (questionText ? '' : status) + (replyPrompt ? '\n\nType your reply here, or tap Home to cancel.' : '');
     const multipart = splitText(redact(text, [this.a.telegram.token])).length > 1;
     const recordText = (message, multipart = false) => record?.(message,
-      { multipart, ...(keyboard?.force_reply ? { forceReply: true } : {}) });
+      { multipart, ...(choiceSignature ? { choiceSignature } : {}), ...(keyboard?.force_reply ? { forceReply: true } : {}) });
+    if (proactive && item.deliveryClaim === claim && item.delivery === 'preparing') {
+      // No Telegram attempt happened during the bounded wait. Only the actual
+      // send boundary becomes non-recoverable after an unknown outcome.
+      delete item.automaticCompletion;
+      item.delivery = 'sending'; this.store.data.notices[item.key] = 'sending'; this.store.save();
+    }
+    onAttempt?.();
     const messages = await this.a.send(text, item.jobId, keyboard,
       message => recordText(message, multipart), { silent, replyTo, maySend });
     if (!prepared?.images.length || attempted() || !messages.length || this.a.stopping || maySend?.() === false) return messages;
@@ -427,7 +542,7 @@ export class Controls {
     } else if (view === 'settings') {
       const projectId = selected?.id || 'general';
       const muted = settings.mutedProjects.includes(projectId);
-      text = `Notification settings\n\nTelegram alerts: ${this.activity.status().label}\nAutomatic pauses proactive alerts for 30 minutes after you send a message in Codex. While alerts are paused, open Inbox or Updates to check new activity. Choose Automatic or Always send to turn alerts back on.\n\nRoutine desktop updates: ${settings.routine === 'inbox' ? 'inbox only' : settings.routine === 'digest' ? 'hourly digest' : settings.routine}\nQuiet hours: ${settings.quiet ? '23:00–08:00' : 'off'} (${settings.timeZone})\nQuestions and failures during quiet hours: ${settings.urgentDuringQuiet ? 'notify normally' : 'send silently'}\nUpdate length: ${settings.detail}\nRoutine alerts for ${selected?.name || 'General'}: ${muted ? 'inbox only' : 'follow defaults'}\n\nQuestions and failures remain in the inbox. Your direct Telegram conversations always work.`;
+      text = `Notification settings\n\nTelegram alerts: ${this.activity.status().label}\nAutomatic pauses proactive alerts until 30 minutes without input in any Windows app. Completed work from that active period stays in Updates without a later alert. Pending questions can notify you once away, within the 30-minute freshness limit. If Windows activity is unavailable, verified Codex messages provide the fallback.\n\nRoutine desktop updates: ${settings.routine === 'inbox' ? 'inbox only' : settings.routine === 'digest' ? 'hourly digest' : settings.routine}\nQuiet hours: ${settings.quiet ? '23:00–08:00' : 'off'} (${settings.timeZone})\nQuestions and failures during quiet hours: ${settings.urgentDuringQuiet ? 'notify normally' : 'send silently'}\nUpdate length: ${settings.detail}\nRoutine alerts for ${selected?.name || 'General'}: ${muted ? 'inbox only' : 'follow defaults'}\n\nQuestions and failures remain in the inbox. Your direct Telegram conversations always work.`;
       rows = [[button('Automatic · 30m', 'notify:auto'), button('Always send', 'notify:always'), button('Pause alerts', 'notify:paused')],
         [button('Immediate', 'mode:immediate'), button('Silent', 'mode:silent')],
         [button('Hourly digest', 'mode:digest'), button('Inbox only', 'mode:inbox')],
@@ -500,7 +615,8 @@ export class Controls {
       if (item?.kind === 'completion' && isVisible(item) && this.inbox.review(id, { removeNotification: true })) count++;
     }
     await this.confirm(q, count ? scope === 'updates' ? `${count} updates marked reviewed.` : `Cleanup started for ${count} messages.` : 'Nothing to clear here.');
-    await this.flush();
+    await this.flushCleanup();
+    void this.flush().catch(() => {});
     return this.open(scope === 'bot' ? 'home' : scope === 'all' ? panel.view : 'cleanup', q.message);
   }
   freshness() {
@@ -769,7 +885,10 @@ export class Controls {
         try { await this.a.send(`Your choice could not be confirmed: ${redact(error.message, [this.a.telegram.token])}\nNothing was sent to another project. Check /inbox before retrying.`); } catch {}
       } finally {
         await this.refreshChoiceMarkup(item);
-        if (item.source === 'bridge') await this.flush(); else await this.refreshClosedInboxPanels();
+        if (item.source === 'bridge') {
+          await this.flushCleanup();
+          void this.flush().catch(() => {});
+        } else await this.refreshClosedInboxPanels();
       }
     };
     // Native input unblocks its waiting job, so it must bypass queued starts.
@@ -899,11 +1018,12 @@ export class Controls {
   async releaseHeldNow() {
     let sent = 0;
     for (const item of Object.values(this.inbox.data.items).sort((a, b) => Number(needsAttention(b)) - Number(needsAttention(a)) || b.createdAt - a.createdAt)) {
-      if (item.delivery !== 'held') continue;
+      if (!['held', 'preparing'].includes(item.delivery) || this.preparingClaims.has(item.deliveryClaim)) continue;
       if (!isVisible(item)) {
         item.delivery = 'inbox'; this.store.data.notices[item.key] = 'inbox'; this.store.save(); continue;
       }
       if (this.suppressOld(item)) continue;
+      if (item.nativePriorityDeferred) continue;
       if (sent >= 1 || this.a.stopping || this.activity.blocks(item) || item.snoozedUntil > this.inbox.now()) continue;
       const reminder = item.reminder === 'pending';
       if (reminder && this.activity.mode === 'paused') continue;
@@ -920,24 +1040,56 @@ export class Controls {
     }
   }
   async flushNow() {
-    const now = this.inbox.now();
+    this.activity.refresh();
+    let now = this.inbox.now();
     await this.flushCleanup();
+    this.activity.refresh(); now = this.inbox.now();
+    this.retireAutomaticCompletions();
     // Only a still-fresh observation justifies a reminder that needs action.
-    const fresh = this.a.desktop?.health?.status === 'connected' && now - Date.parse(this.a.desktop.health.lastScanAt) < 120_000;
+    const fresh = () => this.a.desktop?.health?.status === 'connected' && this.inbox.now() - Date.parse(this.a.desktop.health.lastScanAt) < 120_000;
     const maySendReminder = () => this.activity.mode !== 'paused';
-    for (const item of Object.values(this.inbox.data.items)) if (fresh && maySendReminder() && item.delivery !== 'held' && !item.questionPageMissing && !this.activity.blocks(item) && now - item.observedAt < 120_000 && isVisible(item) && item.reminder === 'pending' && item.snoozedUntil <= now) {
+    for (const item of Object.values(this.inbox.data.items)) if (fresh() && maySendReminder() && item.delivery !== 'held' && !item.nativePriorityDeferred && !item.questionPageMissing && !this.activity.blocks(item) && this.inbox.now() - item.observedAt < 120_000 && isVisible(item) && item.reminder === 'pending' && item.snoozedUntil <= this.inbox.now()) {
+      if (this.activity.mode === 'auto' && item.source === 'desktop' && !item.route?.direct)
+        await this.activity.refreshAfter(this.inbox.now());
+      else this.activity.refresh();
+      if (this.a.stopping || !fresh() || this.activity.blocks(item) || item.nativePriorityDeferred || item.questionPageMissing ||
+          this.inbox.now() - item.observedAt >= 120_000 || !isVisible(item) || item.reminder !== 'pending' || item.snoozedUntil > this.inbox.now()) continue;
       item.reminder = 'sending'; this.store.save();
       const text = `Reminder · ${this.questionText(item) || item.text}`;
       const multipart = splitText(redact(text, [this.a.telegram.token])).length > 1;
       try {
         const messages = await this.a.send(text, item.jobId, this.buttons(item), m => this.record(item, m, { multipart }),
-          { silent: this.inbox.quietNow() && !this.inbox.data.settings.urgentDuringQuiet, maySend: () => maySendReminder() && !item.questionPageMissing });
+          { silent: this.inbox.quietNow() && !this.inbox.data.settings.urgentDuringQuiet,
+            maySend: () => maySendReminder() && !item.nativePriorityDeferred && !item.questionPageMissing && !this.activity.blocks(item) });
         item.reminder = messages.length ? 'delivered' : 'pending';
       }
       catch { item.reminder = 'unknown'; }
       this.store.save();
     }
-    if (this.activity.mode === 'paused' || this.inbox.quietNow()) return;
+    this.activity.refresh();
+    const digestDeadline = this.inbox.now();
+    const retiredDeadline = this.retiredDigestDeadline();
+    const retiredDigestDue = retiredDeadline > 0 && retiredDeadline <= digestDeadline;
+    const queuedDigests = Object.values(this.inbox.data.items).filter(item => item.delivery === 'digest');
+    if (this.activity.mode === 'auto') {
+      let marked = false;
+      for (const item of queuedDigests) if (item.kind === 'completion' && item.source === 'desktop' &&
+        !item.route?.direct && item.automaticCompletion === undefined) { item.automaticCompletion = true; marked = true; }
+      if (marked) this.store.save();
+    }
+    const eligibleDigests = queuedDigests.filter(item => isVisible(item) && this.inbox.policy(item) !== 'inbox');
+    const unusedClockDue = retiredDigestDue || eligibleDigests.some(item => item.digestAt <= digestDeadline && !item.digestWindowUsedAt);
+    const prospectiveBodies = eligibleDigests.filter(item => !this.activity.blocks(item) && !this.activity.tooOld(item) &&
+      (item.source !== 'desktop' || digestDeadline - item.observedAt < 120_000));
+    const waitingBodies = unusedClockDue ? prospectiveBodies : prospectiveBodies.filter(item => item.digestAt <= digestDeadline && item.digestWindowUsedAt);
+    const digestTriggered = unusedClockDue || waitingBodies.length > 0;
+    if (digestTriggered && !this.activity.status().blocked && waitingBodies.some(item =>
+      item.source === 'desktop' && !item.route?.direct &&
+      (this.activity.mode === 'auto' || item.automaticCompletion)))
+      await this.activity.refreshAfter(this.inbox.now());
+    if (this.a.stopping || this.activity.mode === 'paused' || this.inbox.quietNow()) return;
+    now = this.inbox.now();
+    this.retireAutomaticCompletions();
     const queued = Object.values(this.inbox.data.items).filter(item => item.delivery === 'digest');
     for (const item of queued) if (!isVisible(item) || this.inbox.policy(item) === 'inbox') item.delivery = 'inbox';
     this.store.save();
@@ -945,12 +1097,44 @@ export class Controls {
       (item.source !== 'desktop' || now - item.observedAt < 120_000));
     // The first due item releases the whole eligible batch. Staggered updates
     // must not turn into one notification per arrival an hour later.
-    if (!due.some(item => item.digestAt <= now)) return;
+    const currentRetiredDeadline = this.retiredDigestDeadline();
+    let retiredTrigger = currentRetiredDeadline > 0 && currentRetiredDeadline <= digestDeadline;
+    const triggers = queued.filter(item => item.delivery === 'digest' && item.digestAt <= digestDeadline &&
+      (!item.digestWindowUsedAt || (due.includes(item) && !this.activity.tooOld(item))));
+    if (!triggers.length && !retiredTrigger) return;
+    // A consumed window can finish its own overdue entry. Only an unused clock
+    // releases newer, future-due entries as part of the same hourly batch.
+    if (!retiredTrigger && !triggers.some(item => !item.digestWindowUsedAt))
+      due = due.filter(item => triggers.includes(item));
     // Keep the hourly trigger even if its oldest entry has aged out. The
     // resulting digest contains only recent entries, never the old backlog.
     due = due.filter(item => !this.suppressOld(item));
-    if (!due.length) return;
-    for (const item of due) item.delivery = 'sending'; this.store.save();
+    const retainedDeadline = this.retiredDigestDeadline();
+    retiredTrigger = retainedDeadline > 0 && retainedDeadline <= digestDeadline;
+    if (!due.length) {
+      const awaitingEligibility = queued.some(item => item.delivery === 'digest' && item.digestAt > digestDeadline &&
+        isVisible(item) && this.inbox.policy(item) !== 'inbox' &&
+        ((item.automaticCompletion === false && this.activity.mode === 'auto' && this.activity.blocks(item)) ||
+          (!this.activity.tooOld(item) && item.source === 'desktop' && now - item.observedAt >= 120_000)));
+      if (retiredTrigger && !awaitingEligibility) this.retiredDigestDeadline(digestDeadline);
+      this.store.save(); return;
+    }
+    const claimFields = ['delivery', 'automaticCompletion', 'digestWindowUsedAt', 'retiredDigestAt'];
+    const beforeClaim = Object.values(this.inbox.data.items).map(item => [item,
+      Object.fromEntries(claimFields.filter(key => Object.hasOwn(item, key)).map(key => [key, item[key]]))]);
+    if (retiredTrigger) this.retiredDigestDeadline(digestDeadline);
+    for (const item of triggers) item.digestWindowUsedAt ||= now;
+    for (const item of due) { delete item.automaticCompletion; item.delivery = 'sending'; }
+    try { this.store.save(); }
+    catch (error) {
+      // No Telegram request started. Restore only fields owned by this claim,
+      // including one-shot clock metadata, before any later save can commit it.
+      for (const [item, previous] of beforeClaim) for (const key of claimFields) {
+        if (Object.hasOwn(previous, key)) item[key] = previous[key]; else delete item[key];
+      }
+      try { this.store.save(); } catch { /* The queued in-memory state can be saved on the next operation. */ }
+      throw error;
+    }
     try {
       await this.panel(`Your updates · ${due.length}\n\n${due.slice(0, 8).map(i => short(this.forDisplay(i).displayLabel || i.label, 110)).join('\n')}\n\nOpen Updates for details and to reply to the right conversation.`,
         { inline_keyboard: [[button('Updates', 'updates:0'), button('Needs attention', 'attention:0')]] }, undefined, 'digest',
