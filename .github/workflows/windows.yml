@@ -32,7 +32,7 @@ jobs:
           node scripts/package-release.mjs "${{ matrix.platform }}" dist
           mkdir -p unpacked
           if [[ "$RUNNER_OS" == "Windows" ]]; then
-            unzip -q dist/*.zip -d unpacked
+            python -m zipfile -e dist/*.zip unpacked
           else
             tar -xzf dist/*.tar.gz -C unpacked
           fi
