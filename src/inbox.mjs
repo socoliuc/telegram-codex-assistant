@@ -22,8 +22,9 @@ export class Inbox {
     if (store.data.inbox.version !== 1) throw new Error('Unsupported inbox state; refusing to reset it.');
     this.data = store.data.inbox;
   }
+  idFor(key) { return createHash('sha256').update(key).digest('hex').slice(0, 20); }
   observe(key, values) {
-    const id = createHash('sha256').update(key).digest('hex').slice(0, 20);
+    const id = this.idFor(key);
     let item = this.data.items[id];
     if (!item) {
       item = this.data.items[id] = { id, key, createdAt: this.now(), status: 'open', delivery: 'pending',
@@ -106,8 +107,22 @@ export class Inbox {
   review(id, { removeNotification = false } = {}) {
     const item = this.get(id);
     if (!item || ['input', 'approval'].includes(item.kind)) return false;
+    this.markReviewed(item, removeNotification);
+    this.store.save(); return true;
+  }
+  reviewCompletions(ids) {
+    let count = 0;
+    for (const id of ids) {
+      const item = this.get(id);
+      if (item?.kind !== 'completion' || !isVisible(item)) continue;
+      this.markReviewed(item, true);
+      count++;
+    }
+    if (count) this.store.save();
+    return count;
+  }
+  markReviewed(item, removeNotification) {
     item.status = 'reviewed'; item.reviewedAt = this.now(); delete item.snoozedUntil;
     if (removeNotification) item.removeReviewedNotification = true;
-    this.store.save(); return true;
   }
 }

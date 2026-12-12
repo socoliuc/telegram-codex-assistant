@@ -2288,6 +2288,113 @@ const ownerReply = (f, id, text, target) => f.assistant.handleUpdate({ update_id
     from: { id: 1 }, chat: { id: 1, type: 'private' },
     ...(target ? { reply_to_message: typeof target === 'object' ? target : { message_id: target } } : {}) } });
 
+test('Home offers direct project and Auto controls, with no routing changes from stale taps', async () => {
+  const f = fixture(); try {
+    f.store.data.selectedProjectId = 'a';
+    await f.say('/menu');
+    const { message, keyboard } = f.sent[0];
+    const buttons = keyboard.inline_keyboard.flat();
+    assert.ok(buttons.some(b => b.text === 'Project' && b.callback_data === 'ctl:projects'));
+    assert.ok(buttons.some(b => b.text === 'Auto' && b.callback_data === 'ctl:auto'));
+    await f.callback('ctl:general', message);
+    assert.equal(f.store.data.generalDestination, true);
+    await f.callback('ctl:more', message);
+    await f.callback('ctl:auto', message);
+    assert.equal(f.store.data.generalDestination, true);
+    await f.callback('ctl:home', message);
+    await f.callback('ctl:auto', message);
+    assert.ok(!new StateStore(f.store.file).data.generalDestination);
+    assert.equal(f.store.data.selectedProjectId, null);
+    await f.say('/general');
+    await f.say('/auto');
+    assert.ok(!f.store.data.generalDestination);
+    assert.equal(f.sent.length, 1);
+    assert.equal(f.native.length, 0);
+  } finally { f.cleanup(); }
+});
+
+test('recent shortcuts verify the chat, accept only current preview quotes, and return to Chats', async () => {
+  const f = fixture(); try {
+    f.assistant.telegram.token = '42:TEST_SECRET';
+    const chat = f.put('recent');
+    chat.turns[0].items.unshift({ type: 'userMessage', content: [{ type: 'text',
+      text: 'Owner replied in Telegram [request 123] in this conversation:\n\nLast message' }] });
+    const snapshot = { status: 'fresh', recent: [
+      { id: 'managed', cwd: projectA, name: 'Private worker' },
+      { id: 'outside', cwd: unrelatedRoot, name: 'Unrelated' },
+      { id: 'recent', cwd: projectA, name: 'Design' }
+    ] };
+    f.monitor.excludeThreadIds = () => ['managed'];
+    f.assistant.refreshContext = async () => snapshot;
+    await f.say('/chats');
+    const { message, keyboard } = f.sent[0];
+    const panel = f.inbox.data.panels[message.message_id];
+    const view = () => JSON.parse(panel.signature);
+    const pick = label => view()[1].inline_keyboard.flat().find(b => b.text.includes(label)).callback_data;
+    assert.doesNotMatch(JSON.stringify(keyboard), /Private worker|Unrelated/);
+    const first = pick('Design');
+    await f.callback(first, message);
+    assert.match(view()[0], /Last message/);
+    assert.doesNotMatch(view()[0], /request 123/);
+    const quote = { ...message, text: view()[0], from: { id: 42, is_bot: true } };
+    await ownerReply(f, 1111, 'Continue', quote);
+    await f.assistant.serial;
+    assert.deepEqual(f.submissions.map(s => s.id), ['recent']);
+    await ownerReply(f, 1112, 'Outdated', { ...quote, text: 'Previous preview' });
+    await f.callback(pick('Back'), message);
+    assert.equal(panel.view, 'browse');
+    assert.ok(!f.store.data.activeChat);
+    await ownerReply(f, 1113, 'Closed', quote);
+    await f.callback(first, message);
+    assert.equal(panel.view, 'browse');
+    chat.thread.cwd = projectB;
+    await f.callback(pick('Design'), message);
+    assert.match(view()[0], /Could not open/);
+    assert.ok(!f.store.data.activeChat);
+    await f.callback(pick('Back'), message);
+    snapshot.status = 'stale';
+    await f.say('/chats');
+    assert.doesNotMatch(panel.signature, /Design/);
+    await f.assistant.serial;
+    assert.equal(f.submissions.length, 1);
+    assert.equal(f.native.length, 0);
+  } finally { f.cleanup(); }
+});
+
+test('bulk review saves once, protects questions, and cleanup indexes legacy replies once', async () => {
+  const f = fixture(); try {
+    const items = Array.from({ length: 10 }, (_, n) =>
+      f.inbox.observe('done' + n, { kind: 'completion', source: 'desktop' }));
+    const question = f.inbox.observe('keep', { kind: 'input', source: 'desktop' });
+    const replies = { 9001: { inboxId: items[0].id } };
+    let enumerations = 0, writes = 0;
+    f.store.data.desktopReplies = new Proxy(replies, { ownKeys(value) { enumerations++; return Reflect.ownKeys(value); } });
+    f.store.save = () => { writes++; };
+    assert.equal(f.inbox.reviewCompletions([question, ...items, ...items].map(i => i.id)), items.length);
+    assert.equal(writes, 1);
+    assert.equal(question.status, 'open');
+    await f.assistant.controls.cleanupNow();
+    assert.equal(enumerations, 1);
+    assert.ok(f.calls.some(c => c.method === 'deleteMessage' && c.params.message_id === 9001));
+  } finally { f.cleanup(); }
+});
+
+test('menus skip unchanged job writes and Running includes older unresolved work', async () => {
+  const f = fixture(); try {
+    f.store.data.jobs.old = { id: 'old', project: 'Earlier', status: 'uncertain' };
+    for (let i = 0; i < 32; i++) f.store.data.jobs['new' + i] = { status: 'completed' };
+    await f.say('/menu');
+    const c = f.assistant.controls;
+    let writes = 0;
+    f.store.save = () => { writes++; };
+    await c.open('running');
+    assert.match(f.calls.findLast(c => c.method === 'editMessageText').params.text, /Earlier/);
+    assert.equal(writes, 1);
+    await c.open('home');
+    assert.equal(writes, 2);
+  } finally { f.cleanup(); }
+});
+
 test('sent replies and notifications are retained without a separate success message', async () => {
   const f = fixture(); try {
     f.put('reply-clutter'); await f.scan();

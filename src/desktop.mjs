@@ -274,6 +274,25 @@ export class DesktopMonitor {
       const byId = new Map(snapshots.polls.map(poll => [poll.thread?.id, poll]));
       const expiredHooks = new Set((snapshots.errors || []).filter(error =>
         !listedIds.has(error.threadId) && /^No Codex thread found for threadId:/.test(error.message || '')).map(error => error.threadId));
+      // The desktop can report an unreachable *other* host for a short-lived
+      // local session. Retire only already-tried lifecycle hints for ended,
+      // unlisted sessions with no work or prior chat observation to reconcile.
+      // A new hook or catalog entry can admit the same ID again immediately.
+      for (const { threadId, message } of snapshots.errors || []) {
+        const previous = watch.threads[threadId];
+        if (!/^Could not determine whether Codex thread .+ exists\. Unavailable or failed hosts:/.test(message || '') ||
+            listedIds.has(threadId) || !previous?.eventAdmissionAt || previous.pollCursor || previous.latestTurnId ||
+            previous.updatedAt || previous.failedTurnId || pending.has(threadId) ||
+            Object.values(this.store.data.desktopSubmissions).some(s => s.threadId === threadId)) continue;
+        const hints = events.filter(event => event.sessionId === threadId);
+        const endedAt = Math.max(...hints.filter(event => event.event === 'SessionEnd').map(event => Date.parse(event.receivedAt)));
+        if (!Number.isFinite(endedAt) || !hints.every(event =>
+          ['SessionStart', 'SessionEnd', 'UserPromptSubmit'].includes(event.event) &&
+          Date.parse(event.receivedAt) <= endedAt && previous.failedEventIds?.includes(event.id)) ||
+          this.now() - endedAt < 120_000) continue;
+        expiredHooks.add(threadId);
+        delete watch.threads[threadId];
+      }
       // When status snapshots fail, use fresh hook events to bound and
       // identify the single turn that can be verified for each affected chat.
       const hookTurns = new Map();
@@ -438,8 +457,9 @@ export class DesktopMonitor {
         watch.threads[row.id] = { updatedAt: row.updatedAt, status: row.status, checkedAt: this.now(), pollCursor: poll.cursor, latestTurnId: latest?.id,
           waiting, waitingGeneration, turnIds: notificationTurns.filter(t => !terminal.has(t.status)).map(t=>t.id) };
         consumed.add(row.id);
-        this.store.save();
       }
+      // Checkpoint scan cursors together. Notification claims and submissions
+      // still persist immediately before their corresponding external action.
       watch.eventIds = [...new Set([...watch.eventIds,...events.filter(e => consumed.has(e.sessionId)).map(e=>e.id)])].slice(-1000);
       this.store.save();
       this.health = { status: statusUnavailable ? 'limited' : 'connected', lastScanAt: new Date(this.now()).toISOString(), threadCount: rows.size,
@@ -548,7 +568,8 @@ export class DesktopMonitor {
     if (!route?.threadId || route.hostId !== 'local') throw new Error('The original conversation route is unavailable.');
     const questionRoute = route.kind === 'input' && route.questionItemId;
     let current = await this.tools.read(route.threadId, route.hostId, route.kind === 'chat' || questionRoute ? { turnLimit: 1 } : undefined);
-    if (current?.thread?.id !== route.threadId) throw new Error('The original conversation is unavailable. Nothing was sent to another project.');
+    if (current?.thread?.id !== route.threadId || (current.thread.hostId && current.thread.hostId !== route.hostId))
+      throw new Error('The original conversation is unavailable. Nothing was sent to another project.');
     if (route.kind === 'chat' && (this.excludeThreadIds().includes(route.threadId) ||
         projectForChat(this.loadProjects(), current.thread.cwd, current.thread.projectId)?.id !== route.projectId))
       throw new Error('This chat has moved. Open it again from Projects.');

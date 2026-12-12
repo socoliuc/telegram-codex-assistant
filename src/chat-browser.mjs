@@ -36,14 +36,29 @@ export class ChatBrowser {
     return id;
   }
   async projects(message, requestedPage = 0) {
-    await this.a.refreshContext();
+    const snapshot = await this.a.refreshContext();
     const projects = this.a.projects;
     const pages = Math.max(1, Math.ceil(projects.length / pageSize));
     const page = Math.min(requestedPage, pages - 1);
     const actions = projects.slice(page * pageSize, (page + 1) * pageSize)
       .map(project => ({ label: this.safe(project.name, 70), run: msg => this.list(project.id, msg, page) }));
-    return this.panel(`Chats${pages > 1 ? ` · ${page + 1}/${pages}` : ''}\n\nChoose a project.`,
-      message, 'browse', actions, {
+    const recent = [];
+    if (!page && snapshot?.status === 'fresh') {
+      const excluded = new Set(this.a.desktop?.excludeThreadIds?.() || []);
+      for (const thread of snapshot.recent || []) {
+        if (!thread.id || !thread.cwd || excluded.has(thread.id)) continue;
+        const project = projectForChat(projects, thread.cwd);
+        if (!project) continue;
+        excluded.add(thread.id);
+        const label = '↩ ' + this.safe(project.name, 18) + ' · ' + this.safe(thread.name || 'Untitled chat', 32);
+        recent.push({ label, run: msg => this.openChat(project.id, thread, msg, page) });
+        if (recent.length === 3) break;
+      }
+    }
+    const hint = !projects.length ? 'No projects available. Check Connection in More.' :
+      recent.length ? 'Continue a recent chat (↩) or choose a project.' : 'Choose a project.';
+    return this.panel(`Chats${pages > 1 ? ` · ${page + 1}/${pages}` : ''}\n\n${hint}`,
+      message, 'browse', [...recent, ...actions], {
         back: page > 0 ? msg => this.projects(msg, page - 1) : undefined,
         next: page + 1 < pages ? msg => this.projects(msg, page + 1) : undefined
       });
@@ -93,14 +108,14 @@ export class ChatBrowser {
         delete this.data.activeChat;
         this.a.store.save();
       }
-      return this.list(projectId, msg, projectPage, cursor, earlier);
+      return earlier ? this.list(projectId, msg, projectPage, cursor, earlier) : this.projects(msg, projectPage);
     };
     const title = this.safe(thread.name || thread.title || thread.preview || 'Untitled chat', 100);
     const prompt = 'Type below to message this chat.';
     let history;
     try {
       history = await this.a.desktop?.tools.read(thread.id, 'local', { turnLimit: 3 });
-      if (history?.thread?.id !== thread.id ||
+      if (history?.thread?.id !== thread.id || (history.thread.hostId && history.thread.hostId !== 'local') ||
           projectForChat(this.a.projects, history.thread.cwd, history.thread.projectId)?.id !== projectId ||
           this.a.desktop.excludeThreadIds().includes(thread.id)) throw new Error('Chat unavailable');
     } catch {
@@ -112,7 +127,9 @@ export class ChatBrowser {
     }
     const label = this.safe(project.name, 100) + ' · ' + title;
     const excerpts = (history.turns || []).slice(0, 3).reverse().flatMap(({ items = [] }) => {
-      const prompt = items.find(item => item.type === 'userMessage')?.content?.filter(x => x.type === 'text').map(x => x.text).join('\n');
+      const prompt = items.findLast(item => item.type === 'userMessage')?.content?.filter(x => x.type === 'text').map(x => x.text).join('\n')
+        .replace(/^Owner replied in Telegram \[request [^\]\n]+\] in this conversation:\n\n/, '')
+        .replace(/^Owner replied in Telegram \[request [^\]\n]+\] to this earlier \w+ from this conversation:\n<quoted_context>[\s\S]*?<\/quoted_context>\n\nHis new message:\n/, '');
       const answer = items.findLast(item => item.type === 'agentMessage' && (!item.phase || item.phase === 'final_answer'))?.text;
       const scheduled = /^(?:Automation(?: ID)?:|<(?:automation_context|heartbeat)(?:\s|>))/.test(prompt?.trim() || '');
       return [scheduled ? 'Scheduled Codex run' : prompt && 'You\n' + this.safe(prompt, 220),

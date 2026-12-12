@@ -60,10 +60,22 @@ test('compact status polling batches at most eight targets and preserves cursors
   assert.equal(calls[1].args.targets[0].afterCursor, 'old-8');
 });
 
-test('discovery is limited to twenty recent local chats', async () => {
+test('discovery uses history without waiting for sidebar or pinned data and stays local', async () => {
   const tools = new DesktopTools({}); let requested;
-  tools.call = async (name, args) => { requested = args; return { threads: [], pinnedThreads: [] }; };
-  await tools.list(); assert.equal(requested.limit, 20);
+  tools.call = async (name, args) => {
+    assert.equal(name, 'list_threads');
+    requested = args;
+    return { threads: [
+      { kind: 'codex', id: 'foreign', hostId: 'remote' },
+      { kind: 'chatgpt', id: 'other' },
+      ...Array.from({ length: 24 }, (_, i) => ({ kind: 'codex', id: String(i), hostId: 'local', updatedAt: i })),
+    ] };
+  };
+  const rows = await tools.list();
+  assert.deepEqual(requested, { mode: 'history', hostId: 'local', limit: 20 });
+  assert.deepEqual(rows.map(row => row.id), Array.from({ length: 20 }, (_, i) => String(23 - i)));
+  tools.call = async () => ({});
+  await assert.rejects(tools.list(), /Invalid desktop thread catalog/);
 });
 
 test('compact polling collects remaining targets after the native wait wakes for just one chat', async () => {
@@ -293,6 +305,33 @@ test('an expired ephemeral hook is consumed without treating a real chat as unav
     assert.equal(f.monitor.health.readFailures, 0);
     assert.ok(f.store.data.desktopWatch.eventIds.includes('expired-hook'));
     assert.deepEqual(f.reads.map(r => r.id), ['real']);
+  } finally { f.cleanup(); }
+});
+
+test('ended unlisted sessions stop retrying only after a failed observation and a grace period', async () => {
+  const f = fixture(); try {
+    const time = new Date().toISOString();
+    const events = ['gone', 'pending', 'work', 'listed'].map(sessionId =>
+      ({ id: sessionId, sessionId, receivedAt: time, event: 'SessionEnd' }));
+    events.push({ id: 'result', sessionId: 'work', receivedAt: time, event: 'Stop' });
+    f.monitor.loadEvents = () => events;
+    f.put('listed');
+    f.monitor.inbox.observe('pending-item', { source: 'desktop', kind: 'input', route: { threadId: 'pending' } });
+    const poll = f.tools.poll;
+    f.tools.poll = async targets => ({ polls: [], errors: targets.map(({threadId}) => ({
+      threadId, message: 'Could not determine whether Codex thread ' + threadId + ' exists. Unavailable or failed hosts: durable'
+    })) });
+    await f.monitor.scan();
+    assert.equal(f.monitor.health.readFailures, 4);
+    f.advance(31_000); await f.monitor.scan();
+    assert.deepEqual(f.store.data.desktopWatch.eventIds, []);
+    f.advance(91_000); await f.monitor.scan();
+    assert.deepEqual(f.store.data.desktopWatch.eventIds, ['gone']);
+    assert.equal(f.monitor.health.readFailures, 3);
+    f.tools.poll = poll;
+    f.put('gone');
+    await f.monitor.scan();
+    assert.deepEqual(f.reads.map(r => r.id), ['gone']);
   } finally { f.cleanup(); }
 });
 

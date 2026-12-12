@@ -1,5 +1,5 @@
 import { Inbox, isOpen, isVisible, needsAttention, short } from './inbox.mjs';
-import { cleanupNotification, cleanupPanel, notificationIds } from './notification-cleanup.mjs';
+import { cleanupNotification, cleanupPanel, indexReplyIds, notificationIds } from './notification-cleanup.mjs';
 import { redact, splitText } from './core.mjs';
 import { alertBody, alertHeading, alertPreview, displayMessage, formatJobs } from './presentation.mjs';
 import { projectForChat } from './projects.mjs';
@@ -87,13 +87,15 @@ export class Controls {
       !message.forward_origin && !message.forward_from && !message.sender_chat);
   }
   open(view = 'home', message, afterMessageId = 0, sourceId = message?.message_id) {
-    const leavingChat = ['home', 'general', 'browse'].includes(view);
+    const routing = view === 'general' || view === 'auto';
+    const leavingChat = routing || ['home', 'browse'].includes(view);
     const previousChat = leavingChat && this.store.data.activeChat;
     if (leavingChat) this.clearReplyDestination();
-    if (previousChat || view === 'general') {
+    if (previousChat || routing) {
       delete this.store.data.activeChat;
-      if (view === 'general') {
-        this.store.data.generalDestination = true;
+      if (routing) {
+        if (view === 'general') this.store.data.generalDestination = true;
+        else delete this.store.data.generalDestination;
         this.store.data.selectedProjectId = null;
         delete this.store.data.projectPicker;
       }
@@ -114,7 +116,7 @@ export class Controls {
       const projects = /^projects(?::(\d+))?$/.exec(view);
       const render = () => view === 'browse' ? this.a.chats.projects(target) :
         projects ? this.a.showProjectPicker(target, Number(projects[1] || 0)) :
-          this.show(view === 'general' ? 'home' : view, target, true);
+          this.show(routing ? 'home' : view, target, true);
       let id;
       try { id = await render(); }
       catch (error) {
@@ -126,14 +128,16 @@ export class Controls {
         target = undefined; id = await render();
       }
       if (id && !this.inbox.data.panels[String(id)]?.dismissedAt) {
+        let changed = this.inbox.data.homePanelId !== String(id);
         this.inbox.data.homePanelId = String(id);
         for (const oldId of new Set(replaced.filter(Boolean).map(String))) {
           const old = this.inbox.data.panels[oldId];
           if (!old || old.dismissedAt || oldId === String(id)) continue;
           old.dismissedAt = this.inbox.now(); old.expiresAt = 0;
           old.cleanup = { sentAt: old.sentAt, deleteRequested: true };
+          changed = true;
         }
-        this.store.save();
+        if (changed) this.store.save();
       }
       return id;
     };
@@ -511,16 +515,20 @@ export class Controls {
       clearAction = panel?.clearAction || 'clear-chat:' + randomBytes(8).toString('hex');
       const destination = selected?.name || (this.store.data.selectedProjectId ? 'Unavailable project' :
         this.store.data.generalDestination ? 'General' : 'Auto');
-      text = `Home\nSend to: ${destination}\n\n` + (this.store.data.selectedProjectId && !selected ? 'Choose a different destination.' :
-        'Type a message below.');
-      rows = [[button('Chats', 'browse'), button('General', 'general')],
+      const hint = this.store.data.selectedProjectId && !selected ? 'Choose a project or switch to Auto.' :
+        selected || this.store.data.generalDestination ? 'Type below, or tap Chats to continue a conversation.' :
+          'Type below. I’ll ask if the project is unclear.';
+      text = `Home\nSend to: ${short(destination, 100)}\n\n${hint}`;
+      if (this.a.desktop?.health?.status === 'unavailable') text += '\n\nDesktop updates are offline. Check Connection in More.';
+      rows = [[button('Chats', 'browse'), button('Project', 'projects')],
+        [button('General', 'general'), button('Auto', 'auto')],
         [button(attention.length ? `Inbox (${attention.length})` : 'Inbox', 'attention:0'), button('Updates', 'updates:0')],
         [button('Running', 'running'), button('More', 'more')], [button('Clear chat', clearAction)]];
       if (this.activity.mode === 'paused') rows.push([button('Alerts off', 'settings')]);
     } else if (view === 'more') {
       text = 'More\n\nAlerts: ' + this.activity.status().label;
-      rows = [[button('Routing', 'projects'), button('Alert settings', 'settings')],
-        [button('Connection', 'health'), button('Cleanup', 'cleanup')], [homeButton]];
+      rows = [[button('Alert settings', 'settings'), button('Connection', 'health')],
+        [button('Cleanup', 'cleanup')], [homeButton]];
     } else if (/^(attention|snoozed|updates):\d+$/.test(view)) {
       const [filter, rawPage] = view.split(':');
       const items = this.inbox.list(filter), pages = Math.max(1, Math.ceil(items.length / 5));
@@ -542,10 +550,17 @@ export class Controls {
     } else if (view === 'settings') {
       const projectId = selected?.id || 'general';
       const muted = settings.mutedProjects.includes(projectId);
-      text = `Notification settings\n\nTelegram alerts: ${this.activity.status().label}\nAutomatic pauses proactive alerts until 30 minutes without input in any Windows app. Completed work from that active period stays in Updates without a later alert. Pending questions can notify you once away, within the 30-minute freshness limit. If Windows activity is unavailable, verified Codex messages provide the fallback.\n\nRoutine desktop updates: ${settings.routine === 'inbox' ? 'inbox only' : settings.routine === 'digest' ? 'hourly digest' : settings.routine}\nQuiet hours: ${settings.quiet ? '23:00–08:00' : 'off'} (${settings.timeZone})\nQuestions and failures during quiet hours: ${settings.urgentDuringQuiet ? 'notify normally' : 'send silently'}\nUpdate length: ${settings.detail}\nRoutine alerts for ${selected?.name || 'General'}: ${muted ? 'inbox only' : 'follow defaults'}\n\nQuestions and failures remain in the inbox. Your direct Telegram conversations always work.`;
-      rows = [[button('Automatic · 30m', 'notify:auto'), button('Always send', 'notify:always'), button('Pause alerts', 'notify:paused')],
-        [button('Immediate', 'mode:immediate'), button('Silent', 'mode:silent')],
-        [button('Hourly digest', 'mode:digest'), button('Inbox only', 'mode:inbox')],
+      const current = this.activity.status();
+      const option = (label, action, selected) => button((selected ? '✓ ' : '') + label, action);
+      text = [`Notification settings\n${current.label}`,
+        current.mode === 'auto' && 'After 30 minutes away, new alerts resume. Work completed while you were active stays in Updates.',
+        `Quiet hours: ${settings.quiet ? '23:00–08:00 (' + settings.timeZone + ')' : 'off'}`,
+        settings.quiet && `Questions and failures at night: ${settings.urgentDuringQuiet ? 'notify normally' : 'silent'}`,
+        `${short(selected?.name || 'General', 80)}: ${muted ? 'routine alerts muted' : 'default alerts'} · ${settings.detail} updates`,
+        'Direct replies always come through.'].filter(Boolean).join('\n\n');
+      rows = [[option('Auto · 30m', 'notify:auto', current.mode === 'auto'), option('Always', 'notify:always', current.mode === 'always'), option('Pause', 'notify:paused', current.mode === 'paused')],
+        [option('Immediate', 'mode:immediate', settings.routine === 'immediate'), option('Silent', 'mode:silent', settings.routine === 'silent')],
+        [option('Hourly digest', 'mode:digest', settings.routine === 'digest'), option('Inbox only', 'mode:inbox', settings.routine === 'inbox')],
         [button(settings.quiet ? 'Disable quiet hours' : 'Quiet hours 23–08', 'quiet:' + (settings.quiet ? 'off' : 'on'))],
         [button(settings.urgentDuringQuiet ? 'Send urgent quietly at night' : 'Allow urgent night alerts', 'urgent:' + (settings.urgentDuringQuiet ? 'off' : 'on'))],
         [button(settings.detail === 'brief' ? 'Show full updates' : 'Use brief updates', 'detail:' + (settings.detail === 'brief' ? 'full' : 'brief'))],
@@ -563,11 +578,11 @@ export class Controls {
     } else if (view === 'running') {
       let desktop;
       try {
-        const active = (await this.a.desktop.tools.list()).filter(row => row.status === 'active');
+        const active = (await this.a.desktop.tools.list()).filter(row => (row.status?.type || row.status) === 'active');
         desktop = active.length ? active.slice(0, 12).map(row => '• ' + short(row.title || '(untitled)', 150)).join('\n') : 'No active chats in the latest desktop listing.';
         if (active.length > 12) desktop += `\n…and ${active.length - 12} more.`;
       } catch { desktop = 'Current desktop activity is unavailable.'; }
-      const pending = this.a.jobs().filter(job => ['dispatching', 'running', 'awaiting_approval', 'stopping', 'uncertain', 'interrupted'].includes(job.status));
+      const pending = Object.values(this.store.data.jobs).filter(job => ['dispatching', 'running', 'awaiting_approval', 'stopping', 'uncertain', 'interrupted'].includes(job.status));
       text = `Running work\n\nCodex desktop\n${desktop}\n\nWork requested through Telegram\n${pending.length ? formatJobs(pending) : 'No Telegram work is running.'}`;
       rows = [[button('↻ Refresh', 'running'), homeButton]];
     } else if (view === 'health') {
@@ -580,14 +595,7 @@ export class Controls {
       const destination = this.replyDestinationText(active?.label ? 'Messages go to ' + short(active.label, 200) + '.' : '');
       if (destination) text += '\n\n' + destination;
     }
-    const id = await this.panel(text, { inline_keyboard: rows }, message, view);
-    if (cleanupOffer && id && !this.inbox.data.panels[String(id)]?.dismissedAt) {
-      this.inbox.data.panels[String(id)].cleanupOffer = cleanupOffer; this.store.save();
-    }
-    if (clearAction && id && !this.inbox.data.panels[String(id)]?.dismissedAt) {
-      this.inbox.data.panels[String(id)].clearAction = clearAction; this.store.save();
-    }
-    return id;
+    return this.panel(text, { inline_keyboard: rows }, message, view, undefined, { cleanupOffer, clearAction });
   }
   async runCleanup(q, scope, nonce) {
     const panel = this.inbox.data.panels[String(q.message?.message_id)], offer = panel?.cleanupOffer;
@@ -610,10 +618,7 @@ export class Controls {
       this.store.save();
     }
     if (['chat', 'all', 'bot'].includes(scope)) count += this.housekeeping.queue(offer.targets.chat, { deleteRequested: true });
-    if (scope === 'updates') for (const id of offer.targets.updates) {
-      const item = this.inbox.get(id);
-      if (item?.kind === 'completion' && isVisible(item) && this.inbox.review(id, { removeNotification: true })) count++;
-    }
+    if (scope === 'updates') count += this.inbox.reviewCompletions(offer.targets.updates);
     await this.confirm(q, count ? scope === 'updates' ? `${count} updates marked reviewed.` : `Cleanup started for ${count} messages.` : 'Nothing to clear here.');
     await this.flushCleanup();
     void this.flush().catch(() => {});
@@ -627,7 +632,7 @@ export class Controls {
     return `Desktop monitoring: ${status}${health?.lastScanAt ? ' · checked ' + this.age(Date.parse(health.lastScanAt)) : ''}${health?.readFailures ? ` · ${health.readFailures} chats unavailable` : ''}.`;
   }
   age(at) { const minutes = Math.max(0, Math.floor((this.inbox.now() - at) / 60_000)); return minutes < 1 ? 'just now' : minutes < 60 ? `${minutes}m ago` : `${Math.floor(minutes / 60)}h ago`; }
-  async panel(text, keyboard, message, view, options = { silent: true }) {
+  async panel(text, keyboard, message, view, options = { silent: true }, metadata = {}) {
     const rows = [...(keyboard?.inline_keyboard || [])], last = rows.at(-1);
     if (!['home', 'browse', 'chat-list', 'chat-active', 'projects'].includes(view)) {
       const close = button('Close', 'close');
@@ -649,13 +654,14 @@ export class Controls {
       }
       if (panel.dismissedAt) return message.message_id;
       delete panel.clearOffer;
-      if (view !== 'home') delete panel.clearAction;
-      Object.assign(panel, { signature, view, projectId: this.store.data.selectedProjectId || 'general',
+      delete panel.clearAction;
+      delete panel.cleanupOffer;
+      Object.assign(panel, { ...metadata, signature, view, projectId: this.store.data.selectedProjectId || 'general',
         expiresAt: this.inbox.now() + 24 * 60 * 60_000 }); this.store.save();
       return message.message_id;
     }
     const messages = await this.a.send(text, undefined, keyboard, m => {
-      this.inbox.data.panels[String(m.message_id)] = { view, signature: JSON.stringify([text, keyboard]),
+      this.inbox.data.panels[String(m.message_id)] = { ...metadata, view, signature: JSON.stringify([text, keyboard]),
         sentAt: m.date ? m.date * 1000 : this.inbox.now(),
         projectId: this.store.data.selectedProjectId || 'general', expiresAt: this.inbox.now() + 24 * 60 * 60_000 };
       // Menu records have no source route. Bound their retention, keeping recent
@@ -716,6 +722,9 @@ export class Controls {
     const id = String(q.message?.message_id), panel = this.inbox.data.panels[id];
     if (this.controlRemoved(id)) return this.acknowledge(q);
     if (verb === 'answer') return this.answer(q, action);
+    if (['auto', 'general'].includes(verb) && (panel?.view !== 'home' || panel.dismissedAt ||
+        this.inbox.data.homePanelId !== id || panel.expiresAt <= this.inbox.now()))
+      return this.confirm(q, 'That menu expired. Open /menu to change where messages go.');
     if (verb === 'clean') return this.runCleanup(q, value, action.split(':')[2]);
     if (verb === 'clear-chat') {
       if (!panel || panel.view !== 'home' || panel.dismissedAt || this.inbox.data.homePanelId !== id || this.clearingChat)
@@ -827,8 +836,8 @@ export class Controls {
     try { return await this.clearingChat; }
     finally { this.clearingChat = null; }
   }
-  choiceMessages(item) {
-    return notificationIds(this, item)
+  choiceMessages(item, replyIds) {
+    return notificationIds(this, item, replyIds)
       .filter(id => !item.mediaMessageIds?.includes(id)).slice(-20);
   }
   async markBridgeReplySent(messageId) {
@@ -895,7 +904,7 @@ export class Controls {
     if (item.source === 'bridge') return execute();
     this.a.serial = this.a.serial.catch(() => {}).then(execute);
   }
-  async refreshChoiceMarkup(item, limit = 20) {
+  async refreshChoiceMarkup(item, limit = 20, replyIds) {
     if (item.replySentAt && item.notificationMessages?.[this.inbox.data.nextReplyMessageId])
       this.clearReplyDestination();
     if (!isVisible(item)) {
@@ -903,14 +912,14 @@ export class Controls {
       // Keep its identity until Home so that answer cannot fall through to Auto.
       if (item.kind !== 'input' && item.notificationMessages?.[this.inbox.data.nextReplyMessageId]) this.clearReplyDestination();
       if (this.cleaning.has(item.id)) return 0;
-      const pending = cleanupNotification(this, item, limit).finally(() => this.cleaning.delete(item.id));
+      const pending = cleanupNotification(this, item, limit, replyIds).finally(() => this.cleaning.delete(item.id));
       this.cleaning.set(item.id, pending); return pending;
     }
     if (!item.choiceQuestions?.some(q => q.options.length)) return 0;
     const keyboard = this.buttons(item), body = this.questionText(item), signature = JSON.stringify([keyboard, body]);
     item.choiceMarkup ||= {};
     let count = 0;
-    for (const id of this.choiceMessages(item)) {
+    for (const id of this.choiceMessages(item, replyIds)) {
       if (['deleted', 'missing'].includes(item.notificationMessages?.[id]?.status)) continue;
       const previous = item.choiceMarkup[id];
       if (previous?.signature === signature || previous?.retryAt > this.inbox.now()) continue;
@@ -937,7 +946,9 @@ export class Controls {
   }
   syncJobs() {
     for (const job of Object.values(this.store.data.jobs)) if (['failed', 'uncertain', 'interrupted'].includes(job.status)) {
-      this.inbox.observe('job-check:' + job.id, { source: 'bridge', kind: 'failure', jobId: job.id,
+      const key = 'job-check:' + job.id;
+      if (this.inbox.get(this.inbox.idFor(key))) continue;
+      this.inbox.observe(key, { source: 'bridge', kind: 'failure', jobId: job.id,
         label: job.project || 'General', text: `${job.project || 'General'} — needs checking\n\n${job.recoveryNote || job.output || 'The task ' + job.status + '. Inspect its current state before continuing.'}` });
     }
   }
@@ -1003,10 +1014,12 @@ export class Controls {
       if (edits >= 2) break;
       if (panel.dismissedAt && panel.cleanup) edits += await this.cleanupPanel(id);
     }
+    // Build the reverse lookup once per sweep, including legacy route-only copies.
+    const replyIds = indexReplyIds(this);
     for (const item of Object.values(this.inbox.data.items).sort((a,b) =>
       (b.reviewedAt || b.replySentAt || b.resolvedAt || b.observedAt || b.createdAt) - (a.reviewedAt || a.replySentAt || a.resolvedAt || a.observedAt || a.createdAt))) {
       if (edits >= 3) break;
-      edits += await this.refreshChoiceMarkup(item, 3 - edits);
+      edits += await this.refreshChoiceMarkup(item, 3 - edits, replyIds);
     }
     await this.refreshClosedInboxPanels();
   }

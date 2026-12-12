@@ -13,8 +13,15 @@ export function recordDesktopHost(file, pipe = process.env.CODEX_APP_TOOLS_PIPE_
   if (bridge || !valid) return;
   mkdirSync(dirname(file), { recursive: true });
   const temp = file + '.' + randomUUID() + '.tmp';
-  writeFileSync(temp, JSON.stringify({ pipe, observedAt:new Date().toISOString() }), { mode:0o600 });
-  renameSync(temp,file);
+  try {
+    writeFileSync(temp, JSON.stringify({ pipe, observedAt:new Date().toISOString() }), { mode:0o600 });
+    renameSync(temp,file);
+  } catch (error) {
+    try { unlinkSync(temp); } catch {}
+    // A competing hook or reader can briefly lock the host file on Windows.
+    // A missed endpoint refresh must not discard the lifecycle event itself.
+    if (!['EPERM', 'EACCES', 'EBUSY'].includes(error.code)) throw error;
+  }
 }
 const eventNames = folder => readdirSync(folder).filter(n => /^\d{13}-[a-f0-9-]{36}\.json$/.test(n)).sort().reverse();
 function pruneEvents(folder, names) {

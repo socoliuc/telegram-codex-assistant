@@ -9,7 +9,7 @@ Use a private Telegram chat to send work to Codex on your Mac, Linux computer, o
 ## A minute with the bot
 
 1. **Open Home.** The Inbox shows questions, approvals, and failures that need attention. Updates holds completed work.
-2. **Continue a chat.** Tap **Chats**, choose a project, and open a chat. Type below to continue it. Codex answers appear as Telegram replies to your messages.
+2. **Continue a chat.** Tap **Chats**, then a recent conversation marked ↩ or a project to browse its chats. Type below or reply to the current chat preview. Codex answers appear as Telegram replies to your messages.
 3. **Change the subject.** With **Auto** selected, the next plain message is routed again. A clear project request goes to that project, an ordinary question goes to General, and an ambiguous task opens a picker before work starts. Tap **Home** to cancel a reply you have yet to send.
 
 ## Choose your download
@@ -41,8 +41,9 @@ without being pushed later. [Automatic notification behavior](docs/automatic-not
 | **General** · `/general` | Switches Home to General for new messages. |
 | **Clear chat** · `/clear_chat` | Clears recent Telegram messages from both sides, including Home. Use `/menu` to reopen Home when you want it. |
 | **Inbox** · `/inbox` | Opens requests that need attention. Choose an offered answer or open a task to reply. |
-| **Routing** · `/project` | Pins a project for new messages. Select **Auto** to route each new message independently. Find Routing under **More**. |
-| **Running** · `/status` | Lists current desktop activity and work requested through Telegram. |
+| **Project** · `/project` | Pins a project for new messages. You can switch destinations directly on Home. |
+| **Auto** · `/auto` | Leaves the open chat and chooses a destination for each new message. |
+| **Running** · `/status` | Checks activity in the latest 20 local Codex chats and lists Telegram work that is running or needs inspection. |
 | **Updates** · `/updates` | Opens recent results. **Review & clear** dismisses an update and clears its recent Telegram copies. |
 | **Open & reply** | Sends your next plain message to that card’s conversation. An explicit Telegram reply targets the message you quoted. |
 | **Connection** · `/connection` | Shows listener health, project discovery, and the freshness of the desktop connection. |

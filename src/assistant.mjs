@@ -154,7 +154,10 @@ export class Assistant {
         { command: 'menu', description: 'Main menu' },
         { command: 'clear_chat', description: 'Clear recent messages' },
         { command: 'chats', description: 'Open a Codex chat' },
+        { command: 'project', description: 'Choose a project' },
         { command: 'general', description: 'Chat in General' },
+        { command: 'auto', description: 'Choose the project per message' },
+        { command: 'status', description: 'Check running work' },
         { command: 'inbox', description: 'Open questions and requests' },
         { command: 'updates', description: 'Read recent updates' }
       ] }),
@@ -732,9 +735,9 @@ export class Assistant {
     this.projects.slice(page * 6, page * 6 + 6).forEach((p, i) => rows.push([{
       text: (p.id === this.store.data.selectedProjectId ? '✓ ' : '') + redact(p.name, [this.telegram.token]).slice(0, 76),
       callback_data: `project:${nonce}:${page * 6 + i + 1}` }]));
-    rows.push([...(page ? [{ text: '←', callback_data: 'ctl:projects:' + (page - 1) }] : []),
-      { text: '⌂', callback_data: 'ctl:home' },
-      ...(page + 1 < pages ? [{ text: '→', callback_data: 'ctl:projects:' + (page + 1) }] : [])]);
+    rows.push([...(page ? [{ text: 'Back', callback_data: 'ctl:projects:' + (page - 1) }] : []),
+      { text: 'Home', callback_data: 'ctl:home' },
+      ...(page + 1 < pages ? [{ text: 'Next', callback_data: 'ctl:projects:' + (page + 1) }] : [])]);
     picker.messageId = await this.controls.panel(`Routing${pages > 1 ? ' · ' + (page + 1) + '/' + pages : ''}\nCurrent project: ${this.store.data.generalDestination ? 'General' : this.store.data.selectedProjectId ? current : 'Auto'}\n\nPick a project for new messages, or let Auto choose each time.${this.context?.snapshot.status === 'stale' ? '\n\nProject list could not refresh. Try again later.' : ''}`,
       { inline_keyboard: rows }, message, 'projects');
     this.store.data.projectPicker = picker;
@@ -806,12 +809,12 @@ export class Assistant {
       await this.controls.clearChat();
       return;
     }
-    const command = !image && text.match(/^\/(menu|help|start|inbox|settings|connection|updates|project|projects|chats|general|status|cleanup)(?:@\w+)?$/)?.[1];
+    const command = !image && text.match(/^\/(menu|help|start|inbox|settings|connection|updates|project|projects|chats|general|auto|status|cleanup)(?:@\w+)?$/)?.[1];
     if (command) {
       this.controls.housekeeping.record(m, 'command');
       await this.controls.open({ menu: 'home', help: 'home', start: 'home', inbox: 'attention:0', settings: 'settings',
         connection: 'health', updates: 'updates:0', project: 'projects', projects: 'projects', chats: 'browse', general: 'general',
-        status: 'running', cleanup: 'cleanup' }[command], undefined, m.message_id); return;
+        auto: 'auto', status: 'running', cleanup: 'cleanup' }[command], undefined, m.message_id); return;
     }
     let replyId = String(m.reply_to_message?.message_id ?? '');
     const pendingReply = this.controls.inbox.data.nextReplyMessageId;
@@ -849,13 +852,20 @@ export class Assistant {
       void this.controls.flush().catch(() => {});
       return;
     }
-    if (this.controls.inbox.data.panels[replyId]) {
-      await this.controls.help('Choose an inbox item and reply to its Details message, so I can send your answer to the right conversation.'); return;
+    const panel = this.controls.inbox.data.panels[replyId];
+    const activeChat = this.store.data.activeChat;
+    // Menus reuse a Telegram message ID. Only a quote of the currently
+    // displayed, verified chat preview can be used as a conversation target.
+    const quotedChat = panel?.view === 'chat-active' && !panel.dismissedAt && panel.signature &&
+      String(activeChat?.panelId) === replyId && this.controls.isBotMessage(quoted) && quoted.text &&
+      redact(JSON.parse(panel.signature)[0], [this.telegram.token]) === quoted.text;
+    if (panel && !quotedChat) {
+      await this.controls.help('Open a chat in /chats or choose a request in /inbox, then type below. Nothing was sent.'); return;
     }
     if (this.store.data.inputReplies?.[replyId]) {
       await this.controls.help('That question expired or its native session restarted. Your answer was not sent to another project. Ask to continue the original task after checking its status.'); return;
     }
-    const desktopRoute = this.store.data.desktopReplies?.[replyId] || (!replyId && !jobCommand && this.store.data.activeChat);
+    const desktopRoute = quotedChat ? activeChat : this.store.data.desktopReplies?.[replyId] || (!replyId && !jobCommand && activeChat);
     if (desktopRoute) {
       this.controls.housekeeping.trackReply(m, desktopRoute.inboxId);
       this.serial = this.serial.catch(()=>{}).then(async()=>{

@@ -7,6 +7,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -34,6 +35,38 @@ class SilentLauncherTests(unittest.TestCase):
             self.assertFalse(options.get('shell', False))
             self.assertEqual(options['stdin'], subprocess.DEVNULL)
             self.assertEqual(options['stdout'], subprocess.DEVNULL)
+
+    def test_concurrent_listener_does_not_launch_or_truncate_logs(self):
+        with tempfile.TemporaryDirectory(prefix='tg-launch-race-') as temp:
+            root = Path(temp)
+            for name in ['scripts', 'src', '.local']:
+                (root / name).mkdir()
+            launcher = root / 'scripts' / 'launch-silent.pyw'
+            launcher.write_bytes(SOURCE.read_bytes())
+            (root / '.local' / 'config.json').write_text(json.dumps({'nodeBin': sys.executable}))
+            (root / 'src' / 'main.mjs').write_text(
+                'from pathlib import Path\nimport time\n'
+                'print("listener ready", flush=True)\n'
+                'with open("starts", "a") as log: log.write("x")\n'
+                'for _ in range(200):\n'
+                '    if Path("finish").exists(): break\n'
+                '    time.sleep(0.05)\n')
+            command = [sys.executable, str(launcher), 'listener']
+            with subprocess.Popen(command, creationflags=subprocess.CREATE_NO_WINDOW) as first:
+                try:
+                    for _ in range(100):
+                        if (root / 'starts').exists():
+                            break
+                        time.sleep(0.05)
+                    self.assertTrue((root / 'starts').exists())
+                    subprocess.run(command, creationflags=subprocess.CREATE_NO_WINDOW, check=True, timeout=4)
+                    self.assertEqual((root / 'starts').read_text(), 'x')
+                    self.assertEqual((root / '.local' / 'stdout.log').read_text().strip(), 'listener ready')
+                finally:
+                    (root / 'finish').touch()
+                self.assertEqual(first.wait(timeout=5), 0)
+            subprocess.run(command, creationflags=subprocess.CREATE_NO_WINDOW, check=True, timeout=4)
+            self.assertEqual((root / 'starts').read_text(), 'xx')
 
     def test_real_gui_parent_and_console_child_have_no_console(self):
         self.load()

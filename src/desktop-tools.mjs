@@ -51,15 +51,18 @@ export class DesktopTools {
     const rpc = await this.connect();
     const caller = this.callerThreadId();
     if (!caller) throw new Error('The paired assistant conversation is not ready.');
-    const result = await rpc.call('tools/call', { name, arguments: args, _meta: { threadId: caller } }, 60_000);
+    const timeout = name === 'list_threads' ? 5000 : 60_000;
+    const result = await rpc.call('tools/call', { name, arguments: args, _meta: { threadId: caller } }, timeout);
     const text = (result.content || []).filter(c => c.type === 'text').map(c => c.text).join('\n');
     if (result.isError) throw new Error(redact(text || 'Desktop action could not complete.'));
     try { return JSON.parse(text); } catch { return { status: 'accepted', text }; }
   }
   async list() {
-    const page = await this.call('list_threads', { limit: 20 });
-    if (!Array.isArray(page.threads) || !Array.isArray(page.pinnedThreads)) throw new Error('Invalid desktop thread catalog.');
-    return [...new Map([...page.pinnedThreads, ...page.threads].filter(t => t.kind === 'codex' && (!t.hostId || t.hostId === 'local')).map(t => [t.id, t])).values()]
+    // Recent mode also builds the entire sidebar. History returns the local
+    // metadata we need without waiting for unrelated hosts and preferences.
+    const page = await this.call('list_threads', { mode: 'history', hostId: 'local', limit: 20 });
+    if (!Array.isArray(page.threads)) throw new Error('Invalid desktop thread catalog.');
+    return [...new Map(page.threads.filter(t => t?.id && t.kind === 'codex' && (!t.hostId || t.hostId === 'local')).map(t => [t.id, t])).values()]
       .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0)).slice(0, 20);
   }
   async poll(targets) {

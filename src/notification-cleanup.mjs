@@ -1,16 +1,25 @@
 // These IDs come only from delivered bot notifications. Retain their source
 // routes after removal, so a delayed reply can never fall through to General.
-export function notificationIds(controls, item) {
+export function indexReplyIds(controls) {
+  const index = new Map();
+  for (const [id, route] of Object.entries(controls.store.data.desktopReplies || {})) {
+    if (!route.inboxId) continue;
+    if (!index.has(route.inboxId)) index.set(route.inboxId, []);
+    index.get(route.inboxId).push(id);
+  }
+  return index;
+}
+
+export function notificationIds(controls, item, replyIds = indexReplyIds(controls)) {
   return [...new Set([...(item.messageIds || []), ...(item.mediaMessageIds || []),
     ...Object.keys(item.notificationMessages || {}),
-    ...Object.entries(controls.store.data.desktopReplies || {})
-      .filter(([, route]) => route.inboxId === item.id).map(([id]) => id)].map(String))]
+    ...(replyIds.get(item.id) || [])].map(String))]
     .filter(id => /^[1-9]\d*$/.test(id) && !controls.inbox.data.panels[id]);
 }
 
-export async function cleanupNotification(controls, item, limit) {
+export async function cleanupNotification(controls, item, limit, replyIds) {
   item.notificationMessages ||= {};
-  return cleanupMessages(controls, item.notificationMessages, notificationIds(controls, item), limit,
+  return cleanupMessages(controls, item.notificationMessages, notificationIds(controls, item, replyIds), limit,
     { deleteRequested: item.status === 'reviewed' && item.removeReviewedNotification });
 }
 
