@@ -2580,6 +2580,90 @@ test('Recent distinguishes a source folder and installed copy even with the same
   } finally { f.cleanup(); }
 });
 
+test('duplicate chat titles use dates or times and open the matching thread in both lists', async () => {
+  const f = fixture(); try {
+    const rows = ['first', 'second', 'third', 'unique'].map((id, i) => {
+      f.put(id);
+      return { id, name: i === 3 ? 'Other' : 'Discussion', cwd: projectA,
+        updatedAt: new Date(2026, 3, i === 2 ? 3 : 4, 17 - i, 15).getTime() / 1000 };
+    });
+    f.assistant.refreshContext = async () => ({ status: 'fresh', recent: rows });
+    f.assistant.rpc.call = async () => ({ data: rows });
+    await f.say('/chats');
+    const menu = f.sent[0].message;
+    const view = () => JSON.parse(f.inbox.data.panels[menu.message_id].signature);
+    const buttons = () => view()[1].inline_keyboard.flat();
+    const click = label => f.callback(buttons().find(b => b.text === label).callback_data, menu);
+    for (const prefix of ['Project A · ', '']) {
+      if (!prefix) { await click('By project'); await click('Project A'); }
+      const original = buttons().map(b => b.text);
+      assert.equal(new Set(original).size, original.length);
+      assert.ok(original.includes(prefix + 'Other'));
+      const choices = original.filter(t => t.startsWith(prefix + 'Discussion'));
+      assert.equal(choices.length, 3);
+      assert.match(choices[0], /17:15/);
+      assert.match(choices[1], /16:15/);
+      assert.match(choices[2], /3 Apr/);
+      for (const [i, label] of choices.entries()) {
+        await click(label);
+        assert.equal(f.store.data.activeChat.threadId, rows[i].id);
+        assert.ok(view()[0].includes(label));
+        await click('Back');
+        assert.deepEqual(buttons().map(b => b.text), original);
+      }
+    }
+    assert.equal(f.sent.length, 1);
+    assert.equal(f.submissions.length, 0);
+  } finally { f.cleanup(); }
+});
+
+test('duplicate chat titles with the same update minute keep the number in Earlier and Latest', async () => {
+  const f = fixture(); try {
+    const recent = ['first', 'second'].map(id => {
+      const h = f.put(id);
+      h.turns.push({ items: [{ type: 'agentMessage', text: 'Older answer' }] });
+      return { id, name: 'Discussion', cwd: projectA, updatedAt: h.thread.updatedAt };
+    });
+    f.assistant.refreshContext = async () => ({ status: 'fresh', recent });
+    await f.say('/chats');
+    const menu = f.sent[0].message;
+    const view = () => JSON.parse(f.inbox.data.panels[menu.message_id].signature);
+    const click = label => f.callback(view()[1].inline_keyboard.flat().find(b => b.text === label).callback_data, menu);
+    const label = 'Project A · Discussion · #2';
+    await click(label);
+    for (const action of ['Earlier', 'Refresh', 'Latest']) {
+      await click(action);
+      assert.ok(view()[0].includes(label));
+      assert.equal(f.store.data.activeChat.threadId, 'second');
+    }
+    assert.equal(f.submissions.length, 0);
+  } finally { f.cleanup(); }
+});
+
+test('duplicate chat titles stay distinct after truncation, missing dates and navigation name collisions', async () => {
+  const f = fixture(); try {
+    const long = 'Long discussion '.repeat(5);
+    const rows = [long + 'A', long + 'B', 'Home', 'Back', 'Back · #4', 'Message the project']
+      .map((name, i) => ({ id: 'hidden-id-' + i, cwd: projectA, name }));
+    f.assistant.refreshContext = async () => ({ status: 'fresh', recent: rows });
+    f.assistant.rpc.call = async () => ({ data: rows });
+    await f.say('/chats');
+    const menu = f.sent[0].message;
+    const buttons = () => JSON.parse(f.inbox.data.panels[menu.message_id].signature)[1].inline_keyboard.flat();
+    const click = label => f.callback(buttons().find(b => b.text === label).callback_data, menu);
+    for (const limit of [40, 56]) {
+      if (limit === 56) { await click('By project'); await click('Project A'); }
+      const labels = buttons().map(b => b.text);
+      assert.equal(new Set(labels).size, labels.length);
+      assert.ok(labels.every(t => t.length <= limit && !t.includes('hidden-id')));
+      assert.equal(labels.filter(t => t.includes('Long discussion')).length, 2);
+    }
+    await click('Back');
+    assert.ok(buttons().some(b => b.text === '✓ By project'));
+    assert.ok(!f.store.data.activeChat);
+  } finally { f.cleanup(); }
+});
+
 test('Recent and By project use distinct pages, restore Back and reject stale selections', async () => {
   const f = fixture(); try {
     const recent = Array.from({ length: 12 }, (_, i) => {

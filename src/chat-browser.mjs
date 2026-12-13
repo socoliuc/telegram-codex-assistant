@@ -64,6 +64,28 @@ export class ChatBrowser {
     const title = this.safe(thread.name || thread.title || 'Untitled chat', 37 - folder.length);
     return folder + ' · ' + title;
   }
+  chatActions(entries, limit, open) {
+    // Compare the visible labels after truncation. Never use titles as routes.
+    const used = new Set(['Back', 'Home', 'Next', 'Previous', 'Check older', 'Message the project']);
+    const duplicates = entries.filter(({ label }) =>
+      used.has(label) || entries.filter(e => e.label === label).length > 1);
+    for (const entry of entries) if (!duplicates.includes(entry)) used.add(entry.label);
+    return entries.map((entry, index) => {
+      const { thread, label } = entry;
+      if (!duplicates.includes(entry)) return { label, run: msg => open(entry, thread, msg) };
+      const [date, time] = updatedLabel(thread.updatedAt).split(', ');
+      const sameDay = duplicates.some(other => other !== entry && other.label === label &&
+        updatedLabel(other.thread.updatedAt).split(', ')[0] === date);
+      const when = sameDay ? time : date;
+      let suffix = when ? ' · ' + when : '';
+      const format = () => this.safe(label, limit - suffix.length) + suffix;
+      let number = index + 1;
+      while (!suffix || used.has(format())) suffix = ' · #' + number++;
+      const text = format();
+      used.add(text);
+      return { label: text, run: msg => open(entry, { ...thread, menuSuffix: suffix }, msg) };
+    });
+  }
   async panel(text, message, view, actions = [], { back, previous, next, nextLabel = 'Next', tabs, folders } = {}) {
     const nonce = randomBytes(8).toString('hex');
     const callbacks = [];
@@ -102,12 +124,11 @@ export class ChatBrowser {
     const entries = showRecent ? recent : projects;
     const pages = Math.max(1, Math.ceil(entries.length / pageSize));
     const page = Math.min(requestedPage, pages - 1);
-    const actions = entries.slice(page * pageSize, (page + 1) * pageSize).map(entry => {
-      if (!showRecent) return { label: this.safe(entry.name, 70), run: msg => this.list(entry.id, msg, page) };
-      const { project, thread } = entry;
-      const label = this.recentLabel(project, thread);
-      return { label, run: msg => this.openChat(project.id, thread, msg, page) };
-    });
+    const visible = entries.slice(page * pageSize, (page + 1) * pageSize);
+    const actions = showRecent ? this.chatActions(visible.map(({ project, thread }) =>
+      ({ project, thread, label: this.recentLabel(project, thread) })), 40,
+      ({ project }, thread, msg) => this.openChat(project.id, thread, msg, page)) :
+      visible.map(entry => ({ label: this.safe(entry.name, 70), run: msg => this.list(entry.id, msg, page) }));
     const tabs = [{ label: 'Recent', id: 'recent' }, { label: 'By project', id: 'projects' }].map(({ label, id }) => ({
       label: (id === active ? '✓ ' : '') + label,
       run: msg => this.projects(msg, id === active ? page : 0, id)
@@ -168,8 +189,9 @@ export class ChatBrowser {
       return this.panel(`${this.safe(project.name, 100)} · Chats\n\nCodex could not load this project’s chats. Try again.`,
         message, 'chat-list', [{ label: 'Retry', run: msg => this.list(projectId, msg, projectPage, cursor, earlier) }], { back, previous });
     }
-    const actions = page.chats.map(thread => ({ label: this.safe(thread.name || 'Untitled chat', 56),
-        run: msg => this.openChat(projectId, thread, msg, projectPage, cursor, earlier) }));
+    const actions = this.chatActions(page.chats.map(thread =>
+      ({ thread, label: this.safe(thread.name || 'Untitled chat', 56) })), 56,
+      (_, thread, msg) => this.openChat(projectId, thread, msg, projectPage, cursor, earlier));
     const hasChats = actions.length > 0;
     actions.push({ label: 'Message the project', run: msg => this.selectProject(projectId, msg) });
     const hint = hasChats ? 'Tap a chat' :
@@ -278,7 +300,11 @@ export class ChatBrowser {
       for (let i = exchanges.length; i < count; i++) exchanges.push(await formatExchange(turns[i], i));
       const body = showEarlier ? exchanges.map(item => item.full).filter(Boolean).reverse().join('\n\n') : exchanges[0]?.latest;
       // Telegram anchors long edited messages at the bottom of the chat.
-      const heading = label + (showEarlier && updated ? '\n' + updated : '');
+      const suffix = thread.menuSuffix || '';
+      // The full timestamp replaces a date or time, but cannot distinguish a tie.
+      const heading = showEarlier && updated
+        ? label + (suffix.startsWith(' · #') ? suffix : '') + '\n' + updated
+        : label + suffix;
       const transcript = (showEarlier ? [body, heading] : [heading, body]).filter(Boolean).join('\n\n');
       const actions = [];
       if (turns.length > 1 || exchanges[0]?.latest !== exchanges[0]?.full) actions.push({
