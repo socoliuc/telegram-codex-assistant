@@ -64,14 +64,14 @@ export class ChatBrowser {
     const title = this.safe(thread.name || thread.title || 'Untitled chat', 37 - folder.length);
     return folder + ' · ' + title;
   }
-  async panel(text, message, view, actions = [], { back, previous, next, tabs, folders } = {}) {
+  async panel(text, message, view, actions = [], { back, previous, next, nextLabel = 'Next', tabs, folders } = {}) {
     const nonce = randomBytes(8).toString('hex');
     const callbacks = [];
     const action = (label, run) => {
       const index = callbacks.push(run) - 1;
       return { text: label, callback_data: `browse:${nonce}:${index}` };
     };
-    const backButton = back && action('Back', back), nextButton = next && action('Next', next);
+    const backButton = back && action('Back', back), nextButton = next && action(nextLabel, next);
     const previousButton = previous && action('Previous', previous);
     const buttons = actions.map(({ label, run }) => action(label, run));
     const rows = view === 'chat-active' ? [] : folders ? projectRows(buttons) : buttons.map(button => [button]);
@@ -121,6 +121,41 @@ export class ChatBrowser {
         next: page + 1 < pages ? msg => this.projects(msg, page + 1, active) : undefined
       });
   }
+  async projectChatPage(project, start) {
+    // A folder can also contain managed threads and other projects' chats.
+    // Page the verified rows, keeping only lightweight metadata for the next tap.
+    const seen = new Set(this.a.desktop?.excludeThreadIds?.() || []);
+    const visible = [];
+    let catalog;
+    const collect = async rows => {
+      const threads = await resolveChatMembership(this.a.projects, rows, () => catalog ??= this.a.desktop.tools.list());
+      for (const [index, thread] of threads.entries()) {
+        const { id, cwd, hostId, projectId } = thread;
+        if (!id || !cwd || seen.has(id) || (hostId && hostId !== 'local') ||
+            projectForChat(this.a.projects, cwd, projectId, id)?.id !== project.id) continue;
+        seen.add(id);
+        // Resolve catalog-only assignments again if the user goes to another page.
+        visible.push({ id, cwd, hostId, projectId: rows[index].projectId, updatedAt: thread.updatedAt,
+          name: this.safe(thread.name || thread.title || thread.preview || 'Untitled chat', 100) });
+      }
+    };
+    let cursor = start?.cursor;
+    if (start?.rest) await collect(start.rest);
+    // Look ahead for a seventh chat. Bound work for large shared folders.
+    const visited = new Set();
+    while (visited.size < 3 && visible.length <= pageSize && (!start || cursor)) {
+      visited.add(cursor);
+      const page = await this.a.rpc.call('thread/list', {
+        cwd: project.roots, limit: 50, sortKey: 'updated_at', useStateDbOnly: true,
+        ...(cursor ? { cursor } : {})
+      });
+      await collect(page.data || []);
+      cursor = visited.has(page.nextCursor) ? undefined : page.nextCursor;
+      if (!cursor) break;
+    }
+    const rest = visible.slice(pageSize);
+    return { chats: visible.slice(0, pageSize), next: rest.length || cursor ? { rest, cursor } : undefined };
+  }
   async list(projectId, message, projectPage, cursor, earlier = []) {
     const project = this.a.projects.find(p => p.id === projectId);
     if (!project) return this.projects(message, projectPage, 'projects');
@@ -128,26 +163,20 @@ export class ChatBrowser {
     const previous = earlier.length ? msg => this.list(projectId, msg, projectPage, earlier.at(-1), earlier.slice(0, -1)) : undefined;
     let page;
     try {
-      page = await this.a.rpc.call('thread/list', {
-        cwd: project.roots, limit: pageSize, sortKey: 'updated_at', useStateDbOnly: true,
-        ...(cursor ? { cursor } : {})
-      });
+      page = await this.projectChatPage(project, cursor);
     } catch {
       return this.panel(`${this.safe(project.name, 100)} · Chats\n\nCodex could not load this project’s chats. Try again.`,
         message, 'chat-list', [{ label: 'Retry', run: msg => this.list(projectId, msg, projectPage, cursor, earlier) }], { back, previous });
     }
-    const owned = new Set(this.a.desktop?.excludeThreadIds?.() || []);
-    const actions = (await this.resolveThreads(page.data || [])).filter(thread => thread.id && thread.cwd && !owned.has(thread.id) &&
-      projectForChat(this.a.projects, thread.cwd, thread.projectId, thread.id)?.id === projectId)
-      .map(thread => ({ label: this.safe(thread.name || thread.title || thread.preview || 'Untitled chat', 56),
+    const actions = page.chats.map(thread => ({ label: this.safe(thread.name || 'Untitled chat', 56),
         run: msg => this.openChat(projectId, thread, msg, projectPage, cursor, earlier) }));
     const hasChats = actions.length > 0;
     actions.push({ label: 'Message the project', run: msg => this.selectProject(projectId, msg) });
     const hint = hasChats ? 'Tap a chat' :
-      page.nextCursor ? 'No chats here. Tap Next.' : 'No chats yet. Tap below to start.';
+      page.next ? 'No matches here. Check older chats.' : earlier.length ? 'No older chats. Tap Previous.' : 'No chats yet. Tap below to start.';
     return this.panel(`${this.safe(project.name, 100)}${hasChats ? '' : ' · Chats'}${earlier.length ? ' · Page ' + (earlier.length + 1) : ''}  ›  ${hint}`,
-      message, 'chat-list', actions, { back, previous,
-        next: page.nextCursor ? msg => this.list(projectId, msg, projectPage, page.nextCursor, [...earlier, cursor]) : undefined
+      message, 'chat-list', actions, { back, previous, nextLabel: page.next?.rest.length ? 'Next' : 'Check older',
+        next: page.next ? msg => this.list(projectId, msg, projectPage, page.next, [...earlier, cursor]) : undefined
       });
   }
   selectProject(projectId, message) {

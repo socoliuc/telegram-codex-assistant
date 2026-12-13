@@ -2635,6 +2635,76 @@ test('Recent and By project use distinct pages, restore Back and reject stale se
   } finally { f.cleanup(); }
 });
 
+test('project chat pages skip hidden batches and only offer Next for visible conversations', async () => {
+  const f = fixture(); try {
+    const chats = Array.from({ length: 8 }, (_, i) => f.put('visible-' + i).thread);
+    const foreign = { id: 'outside', cwd: projectB, name: 'Outside' };
+    const owned = { id: 'managed', cwd: projectA, name: 'Managed' };
+    f.monitor.excludeThreadIds = () => ['managed'];
+    f.assistant.refreshContext = async () => ({ status: 'fresh', recent: [] });
+    const batches = [
+      [chats[0], foreign, owned, chats[1]], [owned, foreign], [...chats.slice(2), foreign], [owned]
+    ];
+    f.assistant.rpc.call = async (method, { cursor }) => {
+      assert.equal(method, 'thread/list');
+      const i = Number(cursor || 0);
+      return { data: batches[i], nextCursor: i + 1 < batches.length ? String(i + 1) : null };
+    };
+    await f.say('/chats');
+    const menu = f.sent[0].message;
+    const view = () => JSON.parse(f.inbox.data.panels[menu.message_id].signature);
+    const buttons = () => view()[1].inline_keyboard.flat();
+    const click = label => f.callback(buttons().find(b => b.text === label).callback_data, menu);
+    const titles = () => buttons().filter(b => b.text.startsWith('Task ')).map(b => b.text);
+    await click('Project A');
+    assert.deepEqual(titles(), chats.slice(0, 6).map(t => t.title));
+    assert.doesNotMatch(JSON.stringify(view()), /Managed|Outside/);
+    await click('Next');
+    assert.deepEqual(titles(), chats.slice(6).map(t => t.title));
+    assert.ok(!buttons().some(b => b.text === 'Next'));
+    await click(chats[6].title);
+    assert.equal(f.store.data.activeChat.threadId, chats[6].id);
+    await click('Back');
+    assert.match(view()[0], /Page 2/);
+    assert.deepEqual(titles(), chats.slice(6).map(t => t.title));
+    await click('Previous');
+    assert.deepEqual(titles(), chats.slice(0, 6).map(t => t.title));
+    await click('Back');
+    assert.ok(buttons().some(b => b.text === '✓ By project'));
+    assert.ok(!f.store.data.activeChat);
+    assert.equal(f.sent.length, 1);
+    assert.equal(f.submissions.length, 0);
+  } finally { f.cleanup(); }
+});
+
+test('project chat pages bound sparse searches, stop repeated cursors and recheck catalog assignments', async () => {
+  const f = fixture(); try {
+    const project = f.assistant.projects[0];
+    f.assistant.projects.push({ id: 'shared', name: 'Shared', roots: [projectA] });
+    const rows = Array.from({ length: 7 }, (_, i) => f.put('chat-' + i).thread);
+    let queries = 0, owner = project.id;
+    f.tools.list = async () => rows.map(row => ({ ...row, projectId: owner }));
+    f.assistant.rpc.call = async (method, { cursor }) => {
+      queries++;
+      return cursor === '3' ? { data: rows, nextCursor: cursor } :
+        { data: [{ id: 'foreign', cwd: projectB }], nextCursor: String(queries) };
+    };
+    const first = await f.assistant.chats.projectChatPage(project);
+    assert.equal(first.chats.length, 0);
+    assert.equal(queries, 3);
+    assert.equal(first.next.cursor, '3');
+    const second = await f.assistant.chats.projectChatPage(project, first.next);
+    assert.equal(second.chats.length, 6);
+    assert.equal(second.next.rest.length, 1);
+    assert.equal(second.next.cursor, undefined);
+    owner = 'shared';
+    const last = await f.assistant.chats.projectChatPage(project, second.next);
+    assert.deepEqual(last.chats, []);
+    assert.equal(last.next, undefined);
+    assert.equal(queries, 4);
+  } finally { f.cleanup(); }
+});
+
 test('shared folders use live local membership for browse, preview, delivery and reply checks', async () => {
   const f = fixture(); try {
     f.assistant.projects.push({ id: 'shared', name: 'Shared', roots: [projectA] });
