@@ -1641,7 +1641,8 @@ test('confirmed Telegram answers retire controls, but partial and uncertain subm
     assert.equal(f.calls.filter(c => c.method === 'deleteMessage').length, 0);
     assert.ok(f.inbox.list().includes(item));
     await f.callback(answerButtons(message)[3].callback_data, message.message); await f.assistant.serial;
-    assert.ok(f.calls.some(c => c.method === 'editMessageReplyMarkup' && c.params.reply_markup.inline_keyboard.length === 0 && c.params.message_id === message.message.message_id));
+    const receipt = f.calls.find(c => c.method === 'editMessageText' && c.params.reply_markup.inline_keyboard.length === 0 && c.params.message_id === message.message.message_id);
+    assert.match(receipt.params.text, /Answer sent[\s\S]*Blue[\s\S]*Large/);
     assert.equal(f.inbox.list().includes(item), false);
     assert.equal(item.status, 'open', 'submission must not pretend Codex completed the request');
     const uncertainHistory = f.put('cleanup-unknown', 'input');
@@ -1858,7 +1859,9 @@ test('desktop choices send the full answer to the source once across project swi
     await f.callback(answerButtons(original)[1].callback_data, original.message); await f.assistant.serial;
     assert.equal(f.submissions.length, 1); assert.equal(f.submissions[0].id, 'choices');
     assert.ok(f.submissions[0].text.includes(label)); assert.equal(f.store.data.selectedProjectId, 'b');
-    assert.equal(f.calls.filter(c => c.method === 'editMessageReplyMarkup' && c.params.reply_markup.inline_keyboard.length === 0).length, 2);
+    const receipts = f.calls.filter(c => c.method === 'editMessageText' && c.params.reply_markup.inline_keyboard.length === 0);
+    assert.equal(receipts.length, 2);
+    assert.ok(receipts.every(c => c.params.text.includes(label)));
     assert.equal(answerButtons({ keyboard: f.assistant.controls.buttons(item) }).length, 0);
   } finally { f.cleanup(); }
 });
@@ -2294,22 +2297,380 @@ test('Home offers direct project and Auto controls, with no routing changes from
     await f.say('/menu');
     const { message, keyboard } = f.sent[0];
     const buttons = keyboard.inline_keyboard.flat();
-    assert.ok(buttons.some(b => b.text === 'Project' && b.callback_data === 'ctl:projects'));
+    const labels = () => JSON.parse(f.inbox.data.panels[message.message_id].signature)[1].inline_keyboard.flat().map(b => b.text);
+    assert.equal(keyboard.inline_keyboard.length, 4);
+    assert.ok(!labels().includes('Running'));
+    assert.ok(labels().includes('General'));
+    assert.ok(buttons.some(b => b.text === 'Set project' && b.callback_data === 'ctl:projects'));
     assert.ok(buttons.some(b => b.text === 'Auto' && b.callback_data === 'ctl:auto'));
     await f.callback('ctl:general', message);
     assert.equal(f.store.data.generalDestination, true);
+    assert.equal(JSON.parse(f.inbox.data.panels[message.message_id].signature)[0], 'Home\nSend to: General  ·  ✎ Type now');
+    assert.ok(!labels().includes('General'));
+    assert.ok(labels().includes('Auto'));
     await f.callback('ctl:more', message);
+    assert.ok(labels().includes('Running'));
     await f.callback('ctl:auto', message);
     assert.equal(f.store.data.generalDestination, true);
     await f.callback('ctl:home', message);
     await f.callback('ctl:auto', message);
     assert.ok(!new StateStore(f.store.file).data.generalDestination);
+    assert.ok(!labels().includes('Auto'));
+    assert.ok(labels().includes('General'));
     assert.equal(f.store.data.selectedProjectId, null);
     await f.say('/general');
     await f.say('/auto');
     assert.ok(!f.store.data.generalDestination);
     assert.equal(f.sent.length, 1);
     assert.equal(f.native.length, 0);
+  } finally { f.cleanup(); }
+});
+
+test('browsing never sends plain messages to Auto or a pinned project, even after restart', async () => {
+  const f = fixture(); try {
+    const routed = [];
+    f.assistant.routeFreshMessage = async text => routed.push(text);
+    f.assistant.coordinate = async (text, id) => routed.push(id);
+    await f.say('/chats');
+    const menu = f.sent[0].message;
+    const panel = f.inbox.data.panels[menu.message_id];
+    const pick = label => JSON.parse(panel.signature)[1].inline_keyboard.flat().find(b => b.text === label).callback_data;
+    await f.say('Too early');
+    await f.assistant.serial;
+    assert.deepEqual(routed, []);
+    assert.match(f.sent.at(-1).text, /Nothing was sent/);
+    f.store.data.selectedProjectId = 'b';
+    await f.callback(pick('Project A'), menu);
+    assert.match(JSON.parse(panel.signature)[0], /Project A[\s\S]*Tap/);
+    assert.equal(f.store.data.selectedProjectId, 'b');
+    await f.say('Still browsing');
+    await f.assistant.serial;
+    assert.deepEqual(routed, []);
+    const restarted = new Assistant({ store: new StateStore(f.store.file), telegram: f.assistant.telegram,
+      rpc: new EventEmitter(), projects: f.assistant.projects, workspace: f.dir });
+    try {
+      restarted.coordinate = async () => routed.push('unexpected');
+      await restarted.handleUpdate({ update_id: 500, message: { from: { id: 1 }, chat: { id: 1, type: 'private' }, text: 'After restart' } });
+      await restarted.serial;
+      assert.deepEqual(routed, []);
+    } finally { restarted.close(); }
+    await f.callback(pick('Message the project'), menu);
+    assert.match(JSON.parse(panel.signature)[0], /Project A[\s\S]*Type/);
+    await f.say('Go ahead');
+    await f.assistant.serial;
+    assert.deepEqual(routed, ['a']);
+    await f.say('/project');
+    await f.say('Still choosing');
+    await f.assistant.serial;
+    assert.deepEqual(routed, ['a']);
+  } finally { f.cleanup(); }
+});
+
+test('chat preview keeps a single long exchange compact and lets me expand it in place', async () => {
+  const f = fixture(); try {
+    const h = f.put('single');
+    h.turns[0].items = [
+      { type: 'userMessage', content: [{ type: 'text', text: 'Start\n\n' + 'word '.repeat(24) + 'question end' }] },
+      { type: 'agentMessage', text: 'answer '.repeat(34) + 'answer end' }
+    ];
+    f.assistant.refreshContext = async () => ({ status: 'fresh', recent: [{ id: 'single', cwd: projectA, name: 'Design' }] });
+    await f.say('/chats');
+    const menu = f.sent[0].message;
+    const view = () => JSON.parse(f.inbox.data.panels[menu.message_id].signature);
+    const click = label => f.callback(view()[1].inline_keyboard.flat().find(b => b.text.includes(label)).callback_data, menu);
+    await click('Design');
+    const first = view()[0];
+    assert.match(first, /You · Start word.*…\n\nCodex · answer.*…\n\n✎ Type now/);
+    assert.doesNotMatch(first, /question end|answer end/);
+    await click('Expand');
+    assert.match(view()[0], /question end[\s\S]*answer end/);
+    await click('Less');
+    assert.equal(view()[0], first);
+    assert.equal(f.store.data.activeChat.threadId, 'single');
+    assert.equal(f.sent.length, 1);
+    assert.equal(f.submissions.length, 0);
+  } finally { f.cleanup(); }
+});
+
+test('chat preview opens on the latest exchange and expands in place without selecting a new route', async () => {
+  const f = fixture(); try {
+    const h = f.put('recent');
+    h.turns[0].items.unshift({ type: 'userMessage', content: [{ type: 'text', text: 'Latest request' }] });
+    h.turns.push({ items: [{ type: 'agentMessage', text: 'Earlier answer' }] });
+    f.assistant.refreshContext = async () => ({ status: 'fresh', recent: [{ id: 'recent', cwd: projectA, name: 'Design' }] });
+    await f.say('/chats');
+    const menu = f.sent[0].message;
+    const view = () => JSON.parse(f.inbox.data.panels[menu.message_id].signature);
+    const click = label => f.callback(view()[1].inline_keyboard.flat().find(b => b.text.includes(label)).callback_data, menu);
+    await click('Design');
+    const first = view()[0];
+    assert.match(first, /Project A · Design[\s\S]*You · Latest request[\s\S]*Codex · Finished[\s\S]*Type/);
+    assert.doesNotMatch(first, /Earlier answer|Recent messages/);
+    assert.deepEqual(view()[1].inline_keyboard.map(row => row.map(b => b.text)), [['Back', 'Earlier', 'Refresh', 'Home']]);
+    const route = structuredClone(f.store.data.activeChat);
+    await click('Earlier');
+    assert.match(view()[0], /Earlier answer[\s\S]*Latest request/);
+    assert.match(view()[0], /Latest request[\s\S]*Project A · Design[\s\S]*✎ Type now/);
+    assert.equal(view()[0].split('Project A · Design').length, 2);
+    await click('Latest');
+    assert.equal(view()[0], first);
+    assert.deepEqual(f.store.data.activeChat, route);
+    assert.equal(f.sent.length, 1);
+    assert.equal(f.submissions.length, 0);
+    await f.say('/status');
+    const side = f.sent.at(-1).message;
+    assert.notEqual(side.message_id, menu.message_id);
+    await click('Back');
+    assert.equal(f.inbox.data.homePanelId, String(menu.message_id));
+    assert.ok(f.inbox.data.panels[side.message_id].dismissedAt);
+    await f.say('No longer in the chat');
+    await f.assistant.serial;
+    assert.equal(f.native.length, 0);
+    assert.equal(f.submissions.length, 0);
+  } finally { f.cleanup(); }
+});
+
+test('a busy preview finds the prompt on its own turn and never shows an older answer as current', async () => {
+  const f = fixture(); try {
+    const h = f.put('busy');
+    h.turns.unshift({ id: 'active', status: 'inProgress', items: [{ type: 'toolCall' }], nextItemCursor: 'earlier' });
+    const thread = { id: 'busy', name: 'Launch', cwd: projectA };
+    f.assistant.refreshContext = async () => ({ status: 'fresh', recent: [thread] });
+    let turnId = 'active';
+    f.tools.readItems = async (threadId, host, cursor) => {
+      assert.equal(host, 'local'); assert.equal(cursor, 'earlier');
+      return { threadId, turnId, items: [{ type: 'userMessage', content: [{ type: 'text', text: 'Latest instruction' }] }] };
+    };
+    await f.say('/chats');
+    const menu = f.sent[0].message;
+    const view = () => JSON.parse(f.inbox.data.panels[menu.message_id].signature);
+    const click = label => f.callback(view()[1].inline_keyboard.flat().find(b => b.text.includes(label)).callback_data, menu);
+    await click('Launch');
+    assert.match(view()[0], /Latest instruction[\s\S]*Codex is working/);
+    assert.doesNotMatch(view()[0], /Finished the requested work/);
+    turnId = 'different';
+    await click('Refresh');
+    assert.match(view()[0], /Codex is working/);
+    assert.doesNotMatch(view()[0], /Latest instruction|Finished the requested work/);
+    await click('Earlier');
+    assert.match(view()[0], /Finished the requested work[\s\S]*Codex is working/);
+  } finally { f.cleanup(); }
+});
+
+test('Telegram previews show only the verified request, including an earlier paged reply', async () => {
+  const f = fixture(); try {
+    const h = f.put('relay');
+    const marker = 'Owner replied in Telegram [request 81]';
+    const submitted = f.store.data.desktopSubmissions['81'] = { threadId: 'relay', status: 'submitted',
+      resultTurnId: h.turns[0].id, requestMarker: marker };
+    f.store.data.coordinator = 'sender';
+    const relay = { type: 'functionCallOutput', namespace: 'codex_app', name: 'send_message_to_thread',
+      output: { text: '<codex_delegation>\n<source_thread_id>sender</source_thread_id>\n<input>' +
+        marker + ' to this earlier completion from this conversation:\n&lt;quoted_context&gt;\nOld text\n&lt;/quoted_context&gt;\n\nHis new message:\n' +
+        'Review A &amp; B\n\nImages attached through Telegram are saved locally on this computer. Hidden path\n</input>\n</codex_delegation>' } };
+    h.turns[0].items.unshift(relay);
+    const thread = { id: 'relay', name: 'Design', cwd: projectA };
+    f.assistant.refreshContext = async () => ({ status: 'fresh', recent: [thread] });
+    const read = f.tools.read;
+    f.tools.read = async (id, host, options) => {
+      const data = await read(id);
+      if (!options?.includeOutputs) for (const turn of data.turns) for (const i of turn.items) delete i.output;
+      return data;
+    };
+    await f.say('/chats');
+    const menu = f.sent[0].message;
+    const view = () => JSON.parse(f.inbox.data.panels[menu.message_id].signature);
+    const click = label => f.callback(view()[1].inline_keyboard.flat().find(b => b.text.includes(label)).callback_data, menu);
+    await click('Design');
+    assert.match(view()[0], /You · Review A & B[\s\S]*Codex · Finished/);
+    assert.doesNotMatch(view()[0], /Old text|quoted_context|Hidden path|request 81|delegation/);
+    for (const change of [{ threadId: 'other' }, { resultTurnId: 'other' }, { status: 'unknown' }, { requestMarker: 'wrong' }]) {
+      f.store.data.desktopSubmissions['81'] = { ...submitted, ...change };
+      await click('Refresh');
+      assert.doesNotMatch(view()[0], /Review A|Old text|Hidden path/);
+    }
+    f.store.data.desktopSubmissions['81'] = submitted;
+    const original = relay.output.text;
+    for (const invalid of [original.replace('sender', 'stranger'), original.slice(0, -12),
+      original.replace('&lt;/quoted_context&gt;', '')]) {
+      relay.output.text = invalid;
+      await click('Refresh');
+      assert.doesNotMatch(view()[0], /Review A|Old text|Hidden path|request 81|delegation/);
+    }
+    relay.output.text = original;
+    h.turns[0].items.shift();
+    h.turns[0].nextItemCursor = 'older';
+    h.turns.unshift({ id: 'new', status: 'inProgress', items: [{ type: 'userMessage', content: [{ type: 'text', text: 'Follow up' }] }] });
+    let pages = 0;
+    f.tools.readItems = async (threadId, host, cursor, options) => {
+      pages++;
+      return { threadId, turnId: submitted.resultTurnId, items: options?.includeOutputs ? [relay] : [] };
+    };
+    await click('Refresh');
+    assert.equal(pages, 0);
+    await click('Earlier');
+    assert.match(view()[0], /You · Review A & B[\s\S]*You · Follow up/);
+    assert.equal(pages, 1);
+    await click('Latest');
+    assert.doesNotMatch(view()[0], /Review A/);
+    f.tools.readItems = async () => ({ threadId: 'relay', turnId: submitted.resultTurnId, hostId: 'remote', items: [relay] });
+    await click('Refresh');
+    await click('Earlier');
+    assert.doesNotMatch(view()[0], /Review A|Old text|Hidden path/);
+    assert.equal(f.sent.length, 1);
+    assert.equal(f.submissions.length, 0);
+  } finally { f.cleanup(); }
+});
+
+test('failed chat refresh pauses typing until Retry verifies the same project again', async () => {
+  const f = fixture(); try {
+    const h = f.put('moving');
+    f.assistant.refreshContext = async () => ({ status: 'fresh', recent: [{ id: 'moving', cwd: projectA, name: 'Launch' }] });
+    await f.say('/chats');
+    const menu = f.sent[0].message;
+    const view = () => JSON.parse(f.inbox.data.panels[menu.message_id].signature);
+    const click = label => f.callback(view()[1].inline_keyboard.flat().find(b => b.text.includes(label)).callback_data, menu);
+    await click('Launch');
+    const read = f.tools.read;
+    f.tools.read = async () => { throw Error('Temporary outage'); };
+    await click('Refresh');
+    assert.match(view()[0], /Finished the requested work[\s\S]*Could not refresh/);
+    assert.doesNotMatch(view()[0], /Type now/);
+    assert.equal(f.store.data.activeChat.threadId, 'moving');
+    await f.say('Wait for a refresh');
+    await f.assistant.serial;
+    assert.match(f.sent.at(-1).text, /Nothing was sent/);
+    assert.equal(f.submissions.length, 0);
+    f.tools.read = read;
+    await click('Retry');
+    assert.match(view()[0], /Type now/);
+    h.thread.cwd = projectB;
+    await click('Refresh');
+    assert.doesNotMatch(view()[0], /Type now|Finished the requested work/);
+    assert.match(view()[0], /Project A[\s\S]*Launch[\s\S]*Retry/);
+    assert.ok(!f.store.data.activeChat);
+    await f.say('Too early');
+    await f.assistant.serial;
+    assert.match(f.sent.at(-1).text, /Nothing was sent/);
+    assert.equal(f.submissions.length, 0);
+    assert.equal(f.native.length, 0);
+    h.thread.cwd = projectA;
+    await click('Retry');
+    assert.match(view()[0], /Type now/);
+    await f.say('Continue');
+    await f.assistant.serial;
+    assert.deepEqual(f.submissions.map(s => s.id), ['moving']);
+  } finally { f.cleanup(); }
+});
+
+test('Recent distinguishes a source folder and installed copy even with the same long chat title', async () => {
+  const f = fixture(); try {
+    f.assistant.projects[0].name = 'Northstar Studio Assistant';
+    f.assistant.projects[1].name = 'Northstar Studio Assistant (installed)';
+    const name = 'Verify all of the existing discussion routes';
+    f.assistant.refreshContext = async () => ({ status: 'fresh', recent: [
+      { id: 'one', name, cwd: projectA }, { id: 'two', name, cwd: projectB }
+    ] });
+    await f.say('/chats');
+    const [, [a], [b]] = f.sent[0].keyboard.inline_keyboard;
+    assert.notEqual(a.text, b.text);
+    assert.match(b.text, /installed/);
+    assert.ok([a, b].every(btn => btn.text.length <= 40 && btn.text.includes('Verify')));
+    assert.equal(f.store.data.activeChat, undefined);
+  } finally { f.cleanup(); }
+});
+
+test('Recent and By project use distinct pages, restore Back and reject stale selections', async () => {
+  const f = fixture(); try {
+    const recent = Array.from({ length: 12 }, (_, i) => {
+      f.put('chat-' + i);
+      return { id: 'chat-' + i, cwd: projectA, name: 'Discussion ' + (i + 1), updatedAt: f.inbox.now() };
+    });
+    f.assistant.refreshContext = async () => ({ status: 'fresh', recent });
+    f.assistant.projects.push(...Array.from({ length: 11 }, (_, i) => ({
+      id: 'p' + i, name: i === 0 ? 'Full width project name' : 'Site ' + i, roots: []
+    })));
+    f.store.data.selectedProjectId = 'b';
+    await f.say('/menu');
+    const menu = f.sent[0].message;
+    const view = () => JSON.parse(f.inbox.data.panels[menu.message_id].signature);
+    const rows = () => view()[1].inline_keyboard.map(row => row.map(b => b.text));
+    const pick = label => view()[1].inline_keyboard.flat().find(b => b.text === label).callback_data;
+    const click = label => f.callback(pick(label), menu);
+    assert.deepEqual(rows()[0], ['Chats']);
+    await click('Chats');
+    assert.match(view()[0], /^Chats · 1\/2 .*Tap a chat$/);
+    assert.deepEqual(rows()[0], ['✓ Recent', 'By project']);
+    assert.equal(rows().flat().includes('Project B'), false);
+    const stale = pick('Project A · Discussion 1');
+    await click('Next');
+    await click('Project A · Discussion 12');
+    assert.equal(f.store.data.activeChat.threadId, 'chat-11');
+    assert.equal((view()[0].match(/✎/g) || []).length, 1);
+    await click('Back');
+    assert.match(view()[0], /Chats · 2\/2/);
+    assert.deepEqual(rows()[0], ['✓ Recent', 'By project']);
+    assert.deepEqual(rows().at(-1), ['Previous', 'Home']);
+    assert.ok(!f.store.data.activeChat);
+    await click('By project');
+    assert.match(view()[0], /^Chats · 1\/3 .*Tap a project$/);
+    assert.deepEqual(rows().slice(0, 3), [['Recent', '✓ By project'], ['Project A', 'Project B'], ['Full width project name']]);
+    await f.callback(stale, menu);
+    assert.ok(!f.store.data.activeChat);
+    assert.doesNotMatch(view()[0], /✎/);
+    await click('Next');
+    f.assistant.rpc.call = async () => ({ data: [] });
+    await click('Site 6');
+    assert.match(view()[0], /Site 6 · Chats/);
+    await click('Back');
+    assert.match(view()[0], /Chats · 2\/3/);
+    assert.deepEqual(rows()[0], ['Recent', '✓ By project']);
+    await click('Recent');
+    assert.match(view()[0], /Chats · 1\/2/);
+    await click('Home');
+    assert.match(view()[0], /Send to: Project B/);
+    assert.equal(f.sent.length, 1);
+    assert.equal(f.submissions.length, 0);
+    assert.equal(f.native.length, 0);
+  } finally { f.cleanup(); }
+});
+
+test('shared folders use live local membership for browse, preview, delivery and reply checks', async () => {
+  const f = fixture(); try {
+    f.assistant.projects.push({ id: 'shared', name: 'Shared', roots: [projectA] });
+    const h = f.put('shared-chat');
+    const thread = { id: h.thread.id, name: 'Shared discussion', cwd: projectA };
+    const catalog = { ...thread, hostId: 'local', projectId: 'shared', updatedAt: h.thread.updatedAt, status: 'idle' };
+    f.tools.list = async () => [{ ...catalog }];
+    f.assistant.refreshContext = async () => ({ status: 'fresh', recent: [thread] });
+    f.assistant.rpc.call = async method => { assert.equal(method, 'thread/list'); return { data: [thread] }; };
+    await f.say('/chats');
+    const menu = f.sent[0].message;
+    const view = () => JSON.parse(f.inbox.data.panels[menu.message_id].signature);
+    const pick = label => view()[1].inline_keyboard.flat().find(b => b.text === label).callback_data;
+    assert.match(JSON.stringify(view()[1]), /Shared · Shared discussion/);
+    await f.callback(pick('By project'), menu);
+    await f.callback(pick('Project A'), menu);
+    assert.doesNotMatch(JSON.stringify(view()[1]), /Shared discussion/);
+    await f.callback(pick('Back'), menu);
+    await f.callback(pick('Shared'), menu);
+    await f.callback(pick('Shared discussion'), menu);
+    assert.match(view()[0], /^Shared · Shared discussion/);
+    const route = f.store.data.activeChat;
+    assert.equal(route.projectId, 'shared');
+    await f.scan();
+    assert.match(f.sent.at(-1).text, /^Shared · Update/);
+    await f.say('Continue');
+    await f.assistant.serial;
+    assert.deepEqual(f.submissions.map(s => s.id), [thread.id]);
+    for (const change of [{ hostId: 'remote' }, { cwd: projectB }, { projectId: 'a' }, { id: 'other' }]) {
+      f.tools.list = async () => [{ ...catalog, ...change }];
+      await assert.rejects(f.monitor.reply(route, 'Do not send', 7654), /moved|verify/);
+    }
+    f.tools.list = async () => { throw Error('unavailable'); };
+    await assert.rejects(f.monitor.reply(route, 'Do not send', 7654), /moved|verify/);
+    assert.equal(f.submissions.length, 1);
+    assert.equal(f.store.data.desktopSubmissions['7654'], undefined);
   } finally { f.cleanup(); }
 });
 
@@ -3373,6 +3734,96 @@ test('native menus edit in place without Codex turns, preserve preferences and r
   } finally { f.cleanup(); }
 });
 
+test('catalog monitoring is visible in connection details without a repeated Inbox warning', async () => {
+  const f = fixture(); try {
+    f.monitor.health = { status: 'connected', mode: 'catalog-changes', lastScanAt: new Date(f.inbox.now()).toISOString() };
+    assert.match(f.assistant.controls.freshness(), /watching recent chats/);
+    assert.equal(f.assistant.controls.freshness(true), '');
+    f.monitor.health.readFailures = 2;
+    assert.match(f.assistant.controls.freshness(true), /2 chats unavailable/);
+    f.advance(121000);
+    assert.match(f.assistant.controls.freshness(true), /not current/);
+  } finally { f.cleanup(); }
+});
+
+test('short Inbox and Updates pages keep number buttons bound to their own page', async () => {
+  for (const [view, kind] of [['attention', 'input'], ['updates', 'completion']]) {
+    const f = fixture(); try {
+      for (let i = 0; i < 7; i++) f.inbox.observe('entry-' + i, { source: 'desktop', kind,
+        label: 'Northstar Studio · A detailed discussion for the next release ' + i,
+        text: 'Notes for the next step. '.repeat(15), route: { threadId: 'thread-' + i } });
+      await f.assistant.controls.open(view + ':0');
+      const menu = f.sent.at(-1).message;
+      const current = () => JSON.parse(f.inbox.data.panels[menu.message_id].signature);
+      const [text, keyboard] = current();
+      assert.equal(keyboard.inline_keyboard[0].length, 3);
+      assert.ok(text.length < 540);
+      await f.callback('ctl:' + view + ':1', menu);
+      const expected = f.inbox.list(view).slice(3, 6).map(item => 'ctl:item:' + item.id);
+      assert.deepEqual(current()[1].inline_keyboard[0].map(b => b.callback_data), expected);
+      await f.callback(keyboard.inline_keyboard[0][0].callback_data, menu);
+      assert.equal(f.sent.length, 1);
+      assert.equal(f.inbox.data.nextReplyMessageId, undefined);
+    } finally { f.cleanup(); }
+  }
+});
+
+test('Inbox buttons open numbered requests without repeating titles and keep one clear typing cue', async () => {
+  const f = fixture(); try {
+    f.put('color', 'input').turns[0].items[0].text = 'Which color?\n- Blue\n- Green';
+    f.put('size', 'input').turns[0].items[0].text = 'Which size?\n- Small\n- Large';
+    await f.scan();
+    f.store.data.selectedProjectId = 'b';
+    await f.say('/inbox');
+    const list = f.sent.at(-1), [numbers] = list.keyboard.inline_keyboard;
+    assert.deepEqual(numbers.map(b => b.text), ['1', '2']);
+    assert.match(list.text, /Tap a number[\s\S]*Project B/);
+    assert.doesNotMatch(list.text, /Desktop monitoring: connected/);
+    const target = f.inbox.list()[1];
+    assert.equal(numbers[1].callback_data, 'ctl:item:' + target.id);
+    await f.callback(numbers[1].callback_data, list.message);
+    const detail = f.sent.at(-1);
+    assert.ok(detail.text.includes(target.label.split(' · ')[1]));
+    assert.match(detail.text, /Tap an answer or type one reply now/);
+    assert.doesNotMatch(detail.text, /Reply here|your own words/);
+    assert.equal(answerButtons(detail).length, 2);
+    await f.callback(numbers[1].callback_data, list.message);
+    assert.equal(f.sent.at(-1), detail, 'a repeated tap should not resend the card');
+    await f.callback('ctl:home', detail.message);
+    await f.assistant.controls.flushCleanup();
+    const edit = f.calls.findLast(c => c.method === 'editMessageText' && c.params.message_id === detail.message.message_id);
+    assert.match(edit.params.text, /Telegram’s Reply/);
+    assert.doesNotMatch(edit.params.text, /type one reply now/);
+    await f.callback(numbers[1].callback_data, list.message);
+    assert.equal(f.inbox.data.nextReplyMessageId, undefined, 'an old list cannot take over after Home');
+  } finally { f.cleanup(); }
+});
+
+test('Open & reply quotes full updates once, expands brief ones and leaves no recursive button', async () => {
+  for (const brief of [true, false]) {
+    const f = fixture(); try {
+      f.inbox.data.settings.detail = brief ? 'brief' : 'full';
+      f.put('result').turns[0].items[0].text = 'Ready. '.repeat(130) + 'Final sentence.';
+      await f.scan();
+      const card = f.sent[0], item = f.inbox.list('updates')[0];
+      assert.equal(card.text.includes('Final sentence.'), !brief);
+      await f.callback('ctl:item:' + item.id, card.message);
+      const prompt = f.sent.at(-1);
+      assert.equal(prompt.text.includes('Final sentence.'), brief);
+      if (!brief) assert.equal(prompt.options.replyTo, card.message.message_id);
+      assert.match(prompt.text, /Project A[\s\S]*Task result[\s\S]*Type one reply now/);
+      assert.doesNotMatch(prompt.text, /Reply here/);
+      assert.ok(!prompt.keyboard.inline_keyboard.flat().some(b => b.callback_data.startsWith('ctl:item:')));
+      await f.callback('ctl:item:' + item.id, card.message);
+      assert.equal(f.sent.length, 2);
+      await f.say('/chats');
+      await f.say('Continue here', prompt.message.message_id);
+      await f.assistant.serial;
+      assert.deepEqual(f.submissions.map(s => s.id), ['result']);
+    } finally { f.cleanup(); }
+  }
+});
+
 test('Details retain original reply routes while menus can never become mutable conversation targets', async () => {
   const f = fixture(); try {
     f.put('original'); await f.scan();
@@ -3788,8 +4239,12 @@ test('a reply to a failure without a conversation cannot submit work to General'
   const f = fixture(); try {
     f.store.data.jobs.reservation = { id: 'reservation', project: 'A', status: 'failed', roots: [projectA] };
     f.assistant.controls.syncJobs(); const item = f.inbox.list()[0];
+    assert.equal(f.assistant.controls.buttons(item).inline_keyboard[0][0].text, 'Details');
     await f.assistant.controls.item(item.id);
-    assert.equal(f.sent.at(-1).keyboard.inline_keyboard[0][0].text, 'Details');
+    const details = f.sent.at(-1);
+    assert.match(details.text, /No conversation was created/);
+    assert.deepEqual(details.keyboard.inline_keyboard.flat().map(b => b.text), ['Review & clear', 'Home']);
+    assert.equal(f.inbox.data.nextReplyMessageId, undefined);
     await f.say('Try again', f.sent.at(-1).message.message_id); await f.assistant.serial;
     assert.equal(f.native.length, 0); assert.match(f.sent.at(-1).text, /not sent to General/);
   } finally { f.cleanup(); }

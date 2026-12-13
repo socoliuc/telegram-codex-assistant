@@ -24,6 +24,27 @@ test('authorized desktop access exposes the real assistant source without editin
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
+test('only verified local membership breaks a shared-root tie and installed source has a distinct label', () => {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'telegram-shared-')));
+  try {
+    const root = join(dir, 'shared'); mkdirSync(root);
+    const installed = join(dir, 'installed'); mkdirSync(installed);
+    const membership = { projectId: 'b', projectKind: 'local' };
+    writeFileSync(join(dir, '.codex-global-state.json'), JSON.stringify({
+      'local-projects': { a: { id: 'a', name: 'Codex', rootPaths: [root] },
+        b: { id: 'b', name: 'Telegram Codex Assistant', rootPaths: [root] } },
+      'thread-project-assignments': { localThread: membership, remoteThread: membership },
+      'thread-project-membership-host-ids': { localThread: 'local', remoteThread: 'remote' }
+    }));
+    const projects = discoverProjects(dir, { executionAccess: 'desktop-full-access', assistantRoot: installed });
+    assert.equal(projectForChat(projects, root, null, 'localThread')?.id, 'b');
+    assert.equal(projectForChat(projects, root, null, 'remoteThread'), undefined);
+    assert.equal(projectForChat(projects, root), undefined);
+    assert.equal(projectForChat(projects, installed, null, 'localThread')?.name, 'Telegram Codex Assistant (installed)');
+    assert.doesNotMatch(JSON.stringify(projects), /localThread/);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
 test('configured local roots provide project routing without desktop project discovery', () => {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), 'telegram-local-projects-')));
   try {

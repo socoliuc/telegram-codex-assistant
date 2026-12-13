@@ -8,9 +8,10 @@ Use a private Telegram chat to send work to Codex on your Mac, Linux computer, o
 
 ## A minute with the bot
 
-1. **Open Home.** The Inbox shows questions, approvals, and failures that need attention. Updates holds completed work.
-2. **Continue a chat.** Tap **Chats**, then a recent conversation marked ↩ or a project to browse its chats. Type below or reply to the current chat preview. Codex answers appear as Telegram replies to your messages.
-3. **Change the subject.** With **Auto** selected, the next plain message is routed again. A clear project request goes to that project, an ordinary question goes to General, and an ambiguous task opens a picker before work starts. Tap **Home** to cancel a reply you have yet to send.
+1. **Check the destination.** Open **Home** to see where your next message goes. With **Auto**, Codex chooses a destination for each message and asks when the project is unclear. **Set project** keeps one project selected. **General** opens a discussion without a project.
+2. **Browse by tapping.** Open **Chats** and choose a conversation in **Recent**, or tap **By project** to browse the folders. **Previous** and **Next** change pages. **Back** returns to the list you came from. **Message the project** selects the project’s own discussion. If you type while still choosing, the bot asks you to pick a destination and resend. It never holds that message for later.
+3. **Look for ✎ before typing.** An open chat shows its project, title and a short preview. **Earlier** shows up to three exchanges and **Latest** returns to the preview. For a single long exchange, use **Expand** and **Less**. Type to continue that chat until you tap **Back** or **Home**. A Telegram reply to a specific answer always targets the conversation you quoted.
+4. **Answer a request.** Tap a number in **Inbox** or **Updates** to open the corresponding item. A one-reply prompt takes priority over an open chat for one plain message. Tap **Home** to cancel it. You can also tap the answer buttons on a question.
 
 ## Choose your download
 
@@ -41,11 +42,11 @@ without being pushed later. [Automatic notification behavior](docs/automatic-not
 | **General** · `/general` | Switches Home to General for new messages. |
 | **Clear chat** · `/clear_chat` | Clears recent Telegram messages from both sides, including Home. Use `/menu` to reopen Home when you want it. |
 | **Inbox** · `/inbox` | Opens requests that need attention. Choose an offered answer or open a task to reply. |
-| **Project** · `/project` | Pins a project for new messages. You can switch destinations directly on Home. |
+| **Set project** · `/project` | Pins a project for new messages. You can switch destinations directly on Home. |
 | **Auto** · `/auto` | Leaves the open chat and chooses a destination for each new message. |
-| **Running** · `/status` | Checks activity in the latest 20 local Codex chats and lists Telegram work that is running or needs inspection. |
+| **More → Running** · `/status` | Checks activity in the latest 20 local Codex chats and lists Telegram work that is running or needs inspection. |
 | **Updates** · `/updates` | Opens recent results. **Review & clear** dismisses an update and clears its recent Telegram copies. |
-| **Open & reply** | Sends your next plain message to that card’s conversation. An explicit Telegram reply targets the message you quoted. |
+| **Open & reply** | Sends your next plain message to that card’s conversation. The bot quotes a complete update or expands a shortened one before you type. |
 | **Connection** · `/connection` | Shows listener health, project discovery, and the freshness of the desktop connection. |
 
 **Review & clear** also removes recent attachments. Telegram keeps older copies and the bot removes their buttons. **Close** removes one bot panel or notice. **Clear chat** is on Home and in Telegram’s command menu. Telegram lets the bot clear messages it has seen from the last 48 hours. Use Telegram’s **Clear History** for anything left. Your Codex chats and Inbox tasks stay available.

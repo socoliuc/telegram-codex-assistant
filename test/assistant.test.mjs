@@ -333,6 +333,89 @@ test('a Telegram prompt gets a quoted Codex answer with a Home button', async ()
   } finally { f.cleanup(); }
 });
 
+test('a waiting coordinator receives an answer during the active turn without duplicating its final', async () => {
+  const f = fixture();
+  try {
+    const job = await f.assistant.coordinate('Ask a question and wait', null, [], null, 300);
+    const item = { type: 'agentMessage', id: 'call_live', delivery: 'async', phase: 'final_answer',
+      text: 'Which day?', questions: [{ title: 'Which day?', options: ['Today', 'Tomorrow'] }] };
+    const turn = { id: job.turnId, status: 'inProgress', items: [item] };
+    const emit = item => f.assistant.onNotification({ method: 'item/completed',
+      params: { threadId: job.threadId, turnId: job.turnId, item } });
+    await emit(item); await emit(item);
+    assert.equal(f.sent.length, 1);
+    const native = f.rpc.call.bind(f.rpc);
+    f.rpc.call = async (method, p) => method === 'thread/turns/list' ? { data: [turn] } : native(method, p);
+    const button = f.sent[0].keyboard.inline_keyboard.flat()[1];
+    await f.assistant.handleUpdate(choose(button.callback_data, 10)); await f.assistant.serial;
+    await f.assistant.handleUpdate(choose(button.callback_data, 11)); await f.assistant.serial;
+    const steers = f.rpc.calls.filter(c => c.method === 'turn/steer');
+    assert.equal(steers.length, 1);
+    assert.equal(steers[0].params.expectedTurnId, job.turnId);
+    assert.match(steers[0].params.input[0].text, /My answer: Tomorrow/);
+    await emit({ type: 'agentMessage', id: 'msg_2', phase: 'final_answer', text: 'Tomorrow confirmed' });
+    turn.status = 'completed';
+    await f.assistant.onNotification({ method: 'turn/completed', params: { threadId: job.threadId, turn } });
+    assert.equal(f.sent.length, 2);
+    assert.match(f.sent[1].text, /Tomorrow confirmed/);
+  } finally { f.cleanup(); }
+});
+
+test('coordinator async choices survive an empty final and submit together only to the same turn', async () => {
+  for (const scenario of ['select', 'superseded', 'changed', 'text', 'uncertain']) {
+    const f = fixture();
+    try {
+      const job = await f.assistant.coordinate('Ask two questions', null, [], null, 300);
+      const item = { type: 'agentMessage', id: 'call_live', delivery: 'async', phase: 'final_answer',
+        text: 'Pick both', questions: [{ title: 'Color?', options: ['Green', 'Blue'] }, { title: 'Size?', options: ['S', 'L'] }] };
+      const empty = { type: 'agentMessage', phase: 'final_answer', id: 'msg_1', text: '' };
+      const turn = { id: job.turnId, status: 'completed', items: [item, empty] };
+      for (const value of turn.items) await f.assistant.onNotification({ method: 'item/completed',
+        params: { threadId: job.threadId, turnId: job.turnId, item: value } });
+      await f.assistant.onNotification({ method: 'turn/completed', params: { threadId: job.threadId, turn } });
+      assert.equal(f.sent.length, 1);
+      const buttons = f.sent[0].keyboard.inline_keyboard.flat();
+      assert.equal(buttons.length, 4);
+      assert.equal(f.sent[0].options.replyTo, 300);
+      const native = f.rpc.call.bind(f.rpc);
+      f.rpc.call = async (method, p) => {
+        if (method !== 'thread/turns/list') return native(method, p);
+        assert.equal(p.threadId, job.threadId); assert.equal(p.itemsView, 'full');
+        return { data: [structuredClone(turn)] };
+      };
+      const tap = async (index, update) => {
+        await f.assistant.handleUpdate(choose(buttons[index].callback_data, update));
+        await f.assistant.serial;
+      };
+      const starts = () => f.rpc.calls.filter(c => c.method === 'turn/start');
+      f.store.data.selectedProjectId = 'a';
+      await tap(3, 10); await tap(3, 11);
+      assert.equal(starts().length, 1);
+      if (scenario === 'changed') item.questions[0].options[0] = 'Yellow';
+      if (scenario === 'superseded') turn.id = 'later';
+      if (scenario === 'uncertain') f.rpc.failTurn = true;
+      if (scenario === 'text') {
+        await f.assistant.handleUpdate({ update_id: 12, message: { from: { id: 1 }, chat: { id: 1, type: 'private' },
+          text: 'Green', reply_to_message: { message_id: 1 }, message_id: 301 } });
+        await f.assistant.serial;
+      } else await tap(0, 12);
+      await tap(0, 13);
+        if (scenario === 'select') {
+          const receipt = f.telegramCalls.findLast(c => c.method === 'editMessageText')?.params;
+          assert.match(receipt.text, /Answer sent[\s\S]*Color\?\nGreen[\s\S]*Size\?\nL/);
+          assert.deepEqual(receipt.reply_markup.inline_keyboard, []);
+        }
+      if (['superseded','changed'].includes(scenario)) assert.equal(starts().length, 1);
+      else {
+        assert.equal(starts().length, 2);
+        assert.equal(starts()[1].params.threadId, job.threadId);
+        assert.match(starts()[1].params.input[0].text, /My answer: L/);
+        assert.match(starts()[1].params.input[0].text, /Green/);
+      }
+    } finally { f.cleanup(); }
+  }
+});
+
 test('unknown users and duplicate updates never reach Codex', async () => {
   const f = fixture();
   try {

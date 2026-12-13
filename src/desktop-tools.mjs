@@ -83,9 +83,10 @@ export class DesktopTools {
     }
     return result;
   }
-  async read(threadId, hostId = 'local', { turnLimit: requestedTurns = 10, includeOutputs = false } = {}) {
+  async read(threadId, hostId = 'local', { turnLimit: requestedTurns = 10, includeOutputs = false,
+    maxOutputCharsPerItem = includeOutputs ? 1600 : 8000 } = {}) {
     if (!Number.isInteger(requestedTurns) || requestedTurns < 1 || requestedTurns > 10) throw new Error('Invalid desktop turn limit.');
-    const args = { threadId, hostId, includeOutputs, maxOutputCharsPerItem: includeOutputs ? 1600 : 8000 };
+    const args = { threadId, hostId, includeOutputs, maxOutputCharsPerItem };
     for (const turnLimit of [requestedTurns, ...[2, 1].filter(n => n < requestedTurns)]) {
       try { return await this.call('read_thread', { ...args, turnLimit }); }
       catch (error) {
@@ -96,8 +97,8 @@ export class DesktopTools {
       }
     }
   }
-  readItems(threadId, hostId, itemCursor) {
-    return this.call('read_thread', { threadId, hostId, itemCursor, itemLimit: 100, includeOutputs: false, maxOutputCharsPerItem: 8000 });
+  readItems(threadId, hostId, itemCursor, { includeOutputs = false } = {}) {
+    return this.call('read_thread', { threadId, hostId, itemCursor, itemLimit: 100, includeOutputs, maxOutputCharsPerItem: includeOutputs ? 4000 : 8000 });
   }
   send(threadId, prompt, hostId = 'local') { return this.call('send_message_to_thread', { threadId, hostId, prompt }); }
   close() { this.rpc?.close(); }

@@ -37,7 +37,8 @@ export class ContextSync {
         signals,
         signalNote: 'Lifecycle event observations only. Stop is not proof of successful completion; other hooks may continue a turn. No prompts or content are captured.',
         recent: page.data.filter(t => t.cwd && allowed.has(pathKey(t.cwd)) && !excluded.has(t.id)).slice(0, 12)
-          .map(t => ({ id: t.id, name: (t.name || '(untitled)').slice(0, 160), cwd: t.cwd, updatedAt: t.updatedAt })),
+          .map(t => ({ id: t.id, name: (t.name || '(untitled)').slice(0, 160), cwd: t.cwd, updatedAt: t.updatedAt,
+            ...(t.projectId ? { projectId: t.projectId } : {}) })),
         moreAvailable: Boolean(page.nextCursor) || page.data.length > 12
       };
     } catch {

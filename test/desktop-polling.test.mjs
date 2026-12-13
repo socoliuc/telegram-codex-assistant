@@ -402,6 +402,99 @@ test('the adapter status error can verify a fresh local completion without scann
   } finally { f.cleanup(); }
 });
 
+function failStatus() {
+  throw Object.assign(new Error('Codex tools/call: Codex app tool request failed'), { code: -32000 });
+}
+
+test('catalog monitoring baselines silently, checks changes once and recovers native polling', async () => {
+  const f = fixture(); try {
+    const native = f.tools.poll;
+    let attempts = 0;
+    f.tools.poll = () => { attempts++; failStatus(); };
+    const active = f.put('active');
+    const old = f.put('old', 'completed');
+    old.turns[0].startedAt -= 50;
+    old.turns[0].completedAt = old.turns[0].startedAt + 1;
+    old.turns[0].items = [{ type: 'agentMessage', phase: 'final_answer', text: 'Previous completion' }];
+    await f.monitor.scan();
+    assert.equal(f.reads.length, 0);
+    f.advance(5000);
+    old.thread.updatedAt += 5; // a title edit must not broadcast the old result
+    active.thread.status.type = 'idle';
+    active.turns[0].status = 'completed';
+    active.turns[0].completedAt = f.monitor.now() / 1000;
+    active.turns[0].items = [{ type: 'agentMessage', phase: 'final_answer', text: 'New completion' }];
+    await f.monitor.scan();
+    await f.monitor.scan();
+    assert.equal(attempts, 1);
+    assert.deepEqual(f.reads.map(r => r.id).sort(), ['active', 'old']);
+    assert.equal(f.monitor.health.mode, 'catalog-changes');
+    assert.equal(f.monitor.health.status, 'connected');
+    const updates = f.monitor.inbox.list('updates');
+    assert.equal(updates.length, 1);
+    assert.match(updates[0].text, /New completion/);
+    f.tools.poll = native;
+    f.advance(65_000);
+    await f.monitor.scan();
+    assert.equal(f.polls.length, 1);
+    assert.equal(f.monitor.health.mode, 'recent-changes');
+    assert.equal(f.monitor.inbox.list('updates').length, 1);
+  } finally { f.cleanup(); }
+});
+
+test('catalog changes survive restart, rotate under budget and verify local waiting flags', async () => {
+  const f = fixture({ maxReadsPerScan: 1 }); try {
+    f.tools.poll = failStatus;
+    const a = f.put('a'), b = f.put('b');
+    f.put('unrelated');
+    await f.monitor.scan();
+    f.advance(10_000);
+    a.thread.activeFlags = a.thread.status.activeFlags = ['waitingOnApproval'];
+    b.thread.updatedAt += 10;
+    const monitor = new DesktopMonitor({ tools: f.tools, store: new StateStore(f.store.file), send: async () => [],
+      now: f.monitor.now, minimumScanMs: 0, maxReadsPerScan: 1, loadProjects: () => [] });
+    await monitor.scan();
+    assert.equal(f.reads.length, 1);
+    assert.equal(monitor.health.deferred, 1);
+    await monitor.scan();
+    await monitor.scan();
+    assert.deepEqual(f.reads.map(r => r.id).sort(), ['a', 'b']);
+    assert.equal(monitor.inbox.list().filter(item => item.kind === 'approval').length, 1);
+  } finally { f.cleanup(); }
+});
+
+test('a pending native approval at catalog startup is verified once without reading unrelated activity', async () => {
+  const f = fixture(); try {
+    f.tools.poll = failStatus;
+    const active = f.put('approval');
+    active.thread.activeFlags = active.thread.status.activeFlags = ['waitingOnApproval'];
+    f.put('unrelated');
+    await f.monitor.scan();
+    await f.monitor.scan();
+    assert.deepEqual(f.reads.map(r => r.id), ['approval']);
+    assert.equal(f.monitor.inbox.list().filter(item => item.kind === 'approval').length, 1);
+  } finally { f.cleanup(); }
+});
+
+test('a stale event cannot advertise a different result or block a later catalog change', async () => {
+  const f = fixture(); try {
+    f.tools.poll = failStatus;
+    const current = f.put('current');
+    const event = { id: 'old', event: 'Stop', sessionId: 'current', turnId: 'different', receivedAt: new Date(f.monitor.now()).toISOString() };
+    f.monitor.loadEvents = () => [event];
+    await f.monitor.scan();
+    assert.equal(f.monitor.inbox.list('updates').length, 0);
+    f.advance(10_000);
+    current.thread.status.type = 'idle';
+    current.thread.updatedAt += 10;
+    current.turns[0].status = 'completed';
+    current.turns[0].completedAt = f.monitor.now() / 1000;
+    current.turns[0].items = [{ type: 'agentMessage', phase: 'final_answer', text: 'Independent update' }];
+    await f.monitor.scan();
+    assert.equal(f.monitor.inbox.list('updates').length, 1);
+  } finally { f.cleanup(); }
+});
+
 test('a new user turn acknowledges an earlier result without fetching the older turn', async () => {
   const f = fixture(); try {
     const h = f.put('one');

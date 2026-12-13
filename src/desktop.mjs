@@ -1,5 +1,5 @@
 import { isWithinRoots, redact } from './core.mjs';
-import { projectForChat } from './projects.mjs';
+import { projectForChat, resolveChatMembership } from './projects.mjs';
 import { Inbox, isOpen, needsAttention } from './inbox.mjs';
 import { questionChoices, choiceRevision, questionAnswered, reconcileSavedChoices } from './choices.mjs';
 
@@ -41,7 +41,7 @@ function* structuredAnswers(item) {
     } catch { /* Unrecognized user text is not evidence a question was answered. */ }
   }
 }
-function answeredQuestions(turns) {
+export function answeredQuestions(turns) {
   const answered = new Map();
   for (const turn of turns) for (const item of turn.items || []) for (const answer of structuredAnswers(item)) {
     const answers = answered.get(answer.callId) || [];
@@ -153,6 +153,15 @@ export class DesktopMonitor {
       now - Date.parse(submission.at) <= replyWatchMs && !excluded.has(submission.threadId));
     const byThread = new Map();
     for (const submission of pending.sort((a, b) => (a.replyCheckedAt || 0) - (b.replyCheckedAt || 0))) {
+      // Discovery can deliver first. A confirmed terminal receipt also closes
+      // the watch after the turn has fallen outside the three-turn window.
+      const key = `desktop:local:${submission.threadId}:${submission.resultTurnId}:terminal`;
+      if (submission.resultTurnId && this.store.data.notices[key] === 'delivered' &&
+          Object.values(this.inbox.data.items).some(item => item.key === key && item.delivery === 'delivered' && item.messageIds?.length)) {
+        submission.replyObservedAt = now;
+        this.store.save();
+        continue;
+      }
       const group = byThread.get(submission.threadId) || [];
       group.push(submission);
       byThread.set(submission.threadId, group);
@@ -161,22 +170,46 @@ export class DesktopMonitor {
       if (this.closed) return;
       for (const submission of group) submission.replyCheckedAt = now;
       try {
-        const { thread, turns } = await this.tools.read(id, 'local', { turnLimit: 3, includeOutputs: true });
-        if (this.closed || thread?.id !== id || (thread.hostId && thread.hostId !== 'local') ||
-            (thread.cwd && isWithinRoots(thread.cwd, this.excludeRoots))) continue;
-        const project = projectForChat(this.loadProjects(), thread.cwd, thread.projectId);
+        const { thread: source, turns } = await this.tools.read(id, 'local', { turnLimit: 3, includeOutputs: true });
+        if (this.closed || source?.id !== id || (source.hostId && source.hostId !== 'local') ||
+            (source.cwd && isWithinRoots(source.cwd, this.excludeRoots))) continue;
+        const projects = this.loadProjects();
+        const [thread] = await resolveChatMembership(projects, [source], () => this.tools.list());
+        if (this.closed) break;
+        const project = projectForChat(projects, thread.cwd, thread.projectId, thread.id);
         for (const submission of group) {
-          const turn = (turns || []).find(turn => containsRequest(turn, submission.requestMarker));
-          if (!turn || !terminal.has(turn.status)) continue;
+          // A long turn can page the original request out of view. Once
+          // verified, never rebind it to a newer turn repeating the marker.
+          const turn = (turns || []).find(turn => turn.id && (submission.resultTurnId
+            ? turn.id === submission.resultTurnId : containsRequest(turn, submission.requestMarker)));
+          if (!turn) continue;
+          const label = `${project?.name || 'General'} · ${thread.title || '(untitled)'}`;
+          submission.resultTurnId = turn.id;
+          const base = { threadId: id, hostId: 'local', turnId: turn.id, direct: true, label, telegramReplyTo: submission.telegramReplyTo,
+            projectId: project?.id || null,
+            origin: { cwd: thread.cwd, projectId: thread.projectId || null },
+            imageRoots: [thread.cwd, ...(project?.roots || [])].filter(Boolean) };
+          // Only the read with tool outputs can prove which Telegram prompt
+          // started an active desktop turn. Don't wait for a final answer to
+          // deliver the question blocking that answer.
+          if (turn === turns[0] && ['inProgress', 'completed'].includes(turn.status)) {
+            const answered = answeredQuestions(turns);
+            const cutoff = turn.status === 'completed' ? turn.items.findLastIndex(isFinalMessage) : -1;
+            const questions = turn.items.slice(cutoff + 1).filter(i => isQuestion(i) && !isAnswered(i, answered));
+            for (const question of questions) {
+              await this.questionNotice(`local:${id}:${turn.id}:question:${question.id}`, base, question, answered,
+                undefined, true, Number(turn.completedAt) * 1000 || now);
+            }
+            if (questions.length) {
+              if (turn.status === 'completed') submission.replyObservedAt = now;
+              continue;
+            }
+          }
+          if (!terminal.has(turn.status)) continue;
           const final = finalMessages(turn).at(-1);
           const continuedBy = turn.status === 'completed' && continuationAfter(turn, turns);
           if (!final && turn.status === 'completed' && !continuedBy) continue;
-          const label = `${project?.name || 'General'} · ${thread.title || '(untitled)'}`;
-          submission.resultTurnId = turn.id;
-          const route = { threadId: id, hostId: 'local', turnId: turn.id, direct: true, label, telegramReplyTo: submission.telegramReplyTo,
-            projectId: project?.id || null, kind: turn.status === 'completed' ? 'completion' : 'failure',
-            origin: { cwd: thread.cwd, projectId: thread.projectId || null },
-            imageRoots: [thread.cwd, ...(project?.roots || [])].filter(Boolean), context: final?.slice(0, 1800) || '' };
+          const route = { ...base, kind: turn.status === 'completed' ? 'completion' : 'failure', context: final?.slice(0, 1800) || '' };
           const text = final || (continuedBy ? 'Continued in Codex.' : `Codex reported this reply as ${turn.status}.`);
           await this.notice(`local:${id}:${turn.id}:terminal`, `${label}\n\n${text}`, route, undefined, true,
             { sourceAt: Number(turn.completedAt) * 1000 || now, imageSource: final, continuedBy });
@@ -260,15 +293,17 @@ export class DesktopMonitor {
       // Bound the hidden status hydration as well as explicit read_thread calls.
       const selected = changed.slice(0, this.maxReadsPerScan);
       let deferred = changed.length - selected.length;
-      let statusUnavailable = false;
+      let statusUnavailable = this.retryStatusAt > this.now();
       let snapshots = { polls: [], errors: [] };
-      if (selected.length) {
+      const statusTargets = statusUnavailable ? 0 : selected.length;
+      if (statusTargets) {
         try {
           snapshots = await this.tools.poll(selected.map(row => ({ threadId: row.id, hostId: row.hostId || 'local',
             ...(watch.threads[row.id]?.pollCursor ? { afterCursor: watch.threads[row.id].pollCursor } : {}) })));
         } catch (error) {
           if (error.code !== -32000 || error.message !== 'Codex tools/call: Codex app tool request failed') throw error;
           statusUnavailable = true;
+          this.retryStatusAt = this.now() + 60_000;
         }
       }
       const byId = new Map(snapshots.polls.map(poll => [poll.thread?.id, poll]));
@@ -293,16 +328,40 @@ export class DesktopMonitor {
         expiredHooks.add(threadId);
         delete watch.threads[threadId];
       }
-      // When status snapshots fail, use fresh hook events to bound and
-      // identify the single turn that can be verified for each affected chat.
+      // When the adapter cannot wait, compare the local catalog instead.
+      // Persist only metadata for the current page. Never advance deferred
+      // or failed rows until their latest turn has been verified.
       const hookTurns = new Map();
+      const supersededHooks = new Set();
       if (statusUnavailable) for (const event of events) {
         if (!event.turnId || !['Stop', 'PermissionRequest'].includes(event.event)) continue;
         const ids = hookTurns.get(event.sessionId) || new Set();
         ids.add(event.turnId);
         hookTurns.set(event.sessionId, ids);
       }
-      const toRead = statusUnavailable ? changed.filter(row => hookTurns.has(row.id)).slice(0, this.maxReadsPerScan) : selected;
+      let toRead = selected;
+      const baseline = statusUnavailable && !watch.catalog;
+      const signature = row => JSON.stringify([row.updatedAt, row.status, row.activeFlags || []]);
+      if (statusUnavailable) {
+        if (baseline) watch.catalogSince = this.lastScanStartedAt ?? this.now();
+        const catalog = watch.catalog ||= {};
+        for (const id of Object.keys(catalog)) if (!listedIds.has(id)) delete catalog[id];
+        if (baseline) for (const row of candidates) {
+          const waiting = row.activeFlags?.some(flag => ['waitingOnApproval', 'waitingOnUserInput'].includes(flag));
+          if (listedIds.has(row.id) && !waiting) catalog[row.id] = signature(row);
+        }
+        const changes = changed.filter(row => {
+          if (hookTurns.has(row.id)) return true;
+          if (!listedIds.has(row.id)) return false;
+          if (catalog[row.id] !== signature(row) || dueReminders.has(row.id) || watch.threads[row.id]?.retryAt) return true;
+          skippedUnchanged++;
+          return false;
+        });
+        toRead = changes.slice(0, this.maxReadsPerScan);
+        deferred = changes.length - toRead.length;
+      } else if (statusTargets) {
+        delete watch.catalog;
+      }
       for (const row of toRead) {
         if (this.closed) break;
         const previous = watch.threads[row.id];
@@ -324,7 +383,7 @@ export class DesktopMonitor {
         // An intervening Telegram request can change what a follow-up refers
         // to. Fetch bounded history only when a direct result needs that proof.
         const latestId = poll.latestTurn?.id;
-        const verifyDirect = latestId && directResults.get(row.id)?.some(id => id !== latestId);
+        const verifyDirect = (latestId || statusUnavailable) && directResults.get(row.id)?.some(id => id !== latestId);
         historyReads++;
         try { data = await this.tools.read(row.id,row.hostId || 'local', { turnLimit: verifyDirect ? 3 : 1 }); }
         catch {
@@ -332,17 +391,32 @@ export class DesktopMonitor {
           recordFailure(row, poll.latestTurn?.id);
           continue;
         }
-        const thread = data?.thread;
-        if (thread?.id !== row.id || excluded.has(thread.id) || !Array.isArray(data.turns)) continue;
-        if (statusUnavailable && !hookTurns.get(row.id).has(data.turns[0]?.id)) { recordFailure(row); continue; }
+        const projects = this.loadProjects();
+        const [thread] = await resolveChatMembership(projects, [data?.thread], () => [row]);
+        if (thread?.id !== row.id || excluded.has(thread.id) || !Array.isArray(data.turns) ||
+            (thread.hostId && thread.hostId !== 'local')) {
+          readFailures++; recordFailure(row); continue;
+        }
+        if (statusUnavailable && !data.turns[0]?.id) { readFailures++; recordFailure(row); continue; }
+        if (statusUnavailable && hookTurns.has(row.id) && !hookTurns.get(row.id).has(data.turns[0].id)) {
+          // A local turn that started after every hint supersedes them. Don't
+          // let the stale hook deliver this turn or delay its next catalog scan.
+          const startedAt = Number(data.turns[0].startedAt) * 1000;
+          const hints = events.filter(e => e.sessionId === row.id && e.turnId && ['Stop', 'PermissionRequest'].includes(e.event));
+          if (listedIds.has(row.id) && hints.every(e => Date.parse(e.receivedAt) <= startedAt)) {
+            for (const hint of hints) supersededHooks.add(hint.id);
+          } else { readFailures++; recordFailure(row); }
+          continue;
+        }
         if (thread.cwd && isWithinRoots(thread.cwd, this.excludeRoots)) {
+          if (statusUnavailable && listedIds.has(row.id)) watch.catalog[row.id] = signature(row);
           watch.threads[row.id] = { updatedAt: row.updatedAt, status: row.status, checkedAt: this.now(),
             pollCursor: poll.cursor, latestTurnId: data.turns[0]?.id };
           consumed.add(row.id); continue;
         }
         const hostId = thread.hostId || row.hostId || 'local';
         if (hostId !== 'local') continue;
-        const project = projectForChat(this.loadProjects(), thread.cwd, thread.projectId);
+        const project = projectForChat(projects, thread.cwd, thread.projectId, thread.id);
         const label = `${project?.name || 'General'} · ${thread.title || '(untitled)'}`;
         const current = data.turns.find(t => t.status === 'inProgress');
         const flags = thread.status?.activeFlags || [];
@@ -402,7 +476,10 @@ export class DesktopMonitor {
         for (const turn of [...notificationTurns].reverse()) {
           const observed = previous?.turnIds?.includes(turn.id);
           const sourceAt = Number(turn.completedAt) > 0 ? Number(turn.completedAt) * 1000 : undefined;
-          const newTurn = Number(turn.startedAt)*1000 >= Date.parse(watch.enabledAt) || observed || events.some(e=>e.sessionId===row.id && e.turnId===turn.id);
+          // A rename or a recovered native poll must not replay an old result.
+          const startedAt = Number(turn.startedAt) * 1000;
+          const newTurn = (startedAt >= Date.parse(watch.enabledAt) && (!watch.catalogSince ||
+            (sourceAt || startedAt) >= watch.catalogSince)) || observed || events.some(e=>e.sessionId===row.id && e.turnId===turn.id);
           const request = this.requestForTurn(thread.id, turn);
           const base = { threadId: thread.id, hostId, turnId: turn.id, projectId: project?.id || null, label,
             direct: Boolean(request), telegramReplyTo: request?.telegramReplyTo,
@@ -424,11 +501,7 @@ export class DesktopMonitor {
             // Baseline unknown historical broadcasts, but never use their age
             // as evidence that a previously observed request was answered.
             if (terminal.has(turn.status) && !newTurn && !this.wasObserved(questionKey)) continue;
-            const question = item.questions?.length ? item.questions.map(q => `${q.title}${q.options?.length ? '\n' + q.options.map(o=>'• '+o).join('\n') : ''}`).join('\n\n') : item.text;
-            const choices = questionChoices(item);
-            await this.notice(questionKey, `${label} — needs your input\n\n${question}\n\n${choices.some(q => q.options.length) ? 'Tap an answer below, or reply here in your own words.' : 'Reply here to answer in this conversation.'}`,
-              { ...base, kind: 'input', questionItemId: item.id, context: question }, seen, !(turn.id===current?.id && nativeWaiting),
-              { sourceAt, imageSource: question, choiceQuestions: choices, answeredQuestionIndexes: choices.filter(q => questionAnswered(q, answered.get(item.id))).map(q => q.index) });
+            await this.questionNotice(questionKey, base, item, answered, seen, !(turn.id===current?.id && nativeWaiting), sourceAt);
           }
           if ((newTurn || this.wasObserved(`${hostId}:${thread.id}:${turn.id}:terminal`)) && terminal.has(turn.status) && !hasQuestion) {
             const final = finalMessages(turn).join('\n\n');
@@ -454,17 +527,19 @@ export class DesktopMonitor {
               telegramReplyTo: request?.telegramReplyTo, kind:approval?'approval':'input', nativeWaiting: true, context:'Native Codex input/approval request' }, seen);
         }
         this.inbox.reconcileDesktop(thread.id, seen, notificationTurns);
+        if (statusUnavailable && listedIds.has(row.id)) watch.catalog[row.id] = signature(row);
         watch.threads[row.id] = { updatedAt: row.updatedAt, status: row.status, checkedAt: this.now(), pollCursor: poll.cursor, latestTurnId: latest?.id,
           waiting, waitingGeneration, turnIds: notificationTurns.filter(t => !terminal.has(t.status)).map(t=>t.id) };
         consumed.add(row.id);
       }
       // Checkpoint scan cursors together. Notification claims and submissions
       // still persist immediately before their corresponding external action.
-      watch.eventIds = [...new Set([...watch.eventIds,...events.filter(e => consumed.has(e.sessionId)).map(e=>e.id)])].slice(-1000);
+      watch.eventIds = [...new Set([...watch.eventIds, ...supersededHooks, ...events.filter(e => consumed.has(e.sessionId)).map(e=>e.id)])].slice(-1000);
       this.store.save();
-      this.health = { status: statusUnavailable ? 'limited' : 'connected', lastScanAt: new Date(this.now()).toISOString(), threadCount: rows.size,
-        readFailures, historyReads, backedOff, deferred, statusTargets: selected.length, skippedOld, skippedUnchanged,
-        recentActivityMinutes: this.recentActivityMs / 60_000, discovery: 'recent-metadata-first', mode: 'recent-changes' };
+      this.health = { status: baseline ? 'limited' : 'connected', lastScanAt: new Date(this.now()).toISOString(), threadCount: rows.size,
+        readFailures, historyReads, backedOff, deferred, statusTargets, skippedOld, skippedUnchanged,
+        recentActivityMinutes: this.recentActivityMs / 60_000, discovery: 'recent-metadata-first',
+        mode: statusUnavailable ? 'catalog-changes' : 'recent-changes' };
     } catch { this.health = { ...this.health, status: 'unavailable' }; }
   }
   wasObserved(key) {
@@ -485,11 +560,30 @@ export class DesktopMonitor {
     }
     return request;
   }
+  async questionNotice(questionKey, base, item, answered, seen, deliver, sourceAt) {
+    const { label } = base;
+    const question = item.questions?.length ? item.questions.map(q => `${q.title}${q.options?.length ? '\n' + q.options.map(o=>'• '+o).join('\n') : ''}`).join('\n\n') : item.text;
+    const choices = questionChoices(item);
+    await this.notice(questionKey, `${label} — needs your input\n\n${question}\n\n${choices.some(q => q.options.length) ? 'Tap an answer below, or reply here in your own words.' : 'Reply here to answer in this conversation.'}`,
+      { ...base, kind: 'input', questionItemId: item.id, context: question }, seen, deliver,
+      { sourceAt, imageSource: question, choiceQuestions: choices, answeredQuestionIndexes: choices.filter(q => questionAnswered(q, answered.get(item.id))).map(q => q.index) });
+  }
   async notice(key, text, route, seen, deliver = true, { continuedBy, ...details } = {}) {
     const id = 'desktop:' + key;
     if (this.closed) return;
     const item = this.inbox.observe(id, { source: 'desktop', kind: route.kind, label: route.label, text, route,
       imageRoots: route.imageRoots || [], ...details });
+    // Discovery can see the same question before the request marker is available.
+    // Upgrade only an undelivered copy. Never replay a sent or uncertain alert.
+    if (route.direct && !item.route?.direct && item.kind === 'input' && isOpen(item) &&
+        !item.replySentAt && !item.answerSubmissionId && !item.snoozedUntil && !item.messageIds?.length &&
+        ['held', 'pending'].includes(item.delivery)) {
+      Object.assign(item.route, { direct: true, telegramReplyTo: route.telegramReplyTo });
+      delete item.nativePriorityDeferred;
+      delete this.store.data.notices[id];
+      item.delivery = 'pending';
+      this.store.save();
+    }
     if (continuedBy && isOpen(item)) {
       item.continuedByTurnId = continuedBy;
       this.inbox.resolve(item, 'Continued in Codex.');
@@ -570,9 +664,13 @@ export class DesktopMonitor {
     let current = await this.tools.read(route.threadId, route.hostId, route.kind === 'chat' || questionRoute ? { turnLimit: 1 } : undefined);
     if (current?.thread?.id !== route.threadId || (current.thread.hostId && current.thread.hostId !== route.hostId))
       throw new Error('The original conversation is unavailable. Nothing was sent to another project.');
-    if (route.kind === 'chat' && (this.excludeThreadIds().includes(route.threadId) ||
-        projectForChat(this.loadProjects(), current.thread.cwd, current.thread.projectId)?.id !== route.projectId))
-      throw new Error('This chat has moved. Open it again from Projects.');
+    if (route.kind === 'chat') {
+      const projects = this.loadProjects();
+      const [thread] = await resolveChatMembership(projects, [current.thread], () => this.tools.list());
+      if (!route.projectId || this.excludeThreadIds().includes(route.threadId) ||
+          projectForChat(projects, thread.cwd, thread.projectId, route.threadId)?.id !== route.projectId)
+        throw new Error('Could not verify this chat’s project. Open it again from Chats.');
+    }
     const item = route.inboxId && this.inbox.get(route.inboxId);
     let savedChoices = [];
     if (['input', 'approval'].includes(route.kind)) {

@@ -2,13 +2,15 @@ import { randomBytes } from 'node:crypto';
 import { isOwner, isOwnerChat, rootsOverlap, isWithinRoots, redact, resolveProject, claimUpdate } from './core.mjs';
 import { formatCompletion, jobLabel } from './presentation.mjs';
 import { join } from 'node:path';
+import { realpathSync } from 'node:fs';
 import { telegramImage } from './telegram.mjs';
 import { Controls, unconfirmedReply } from './controls.mjs';
 import { isVisible } from './inbox.mjs';
-import { questionChoices } from './choices.mjs';
+import { questionChoices, choiceRevision } from './choices.mjs';
+import { answeredQuestions } from './desktop.mjs';
 import { classifyMessage, routeKeyboard } from './message-routing.mjs';
 import { protectMessage, unprotectMessage } from './credentials.mjs';
-import { ChatBrowser } from './chat-browser.mjs';
+import { ChatBrowser, projectRows } from './chat-browser.mjs';
 
 const activeStates = new Set(['dispatching', 'running', 'awaiting_approval', 'stopping', 'uncertain', 'interrupted']);
 const input = (text, images = []) => [{ type: 'text', text: text + (images.length ?
@@ -243,8 +245,13 @@ export class Assistant {
   async ensureCoordinator(projectId = null) {
     const project = this.scopedProject(projectId);
     const binding = project && this.store.data.projectCoordinators?.[projectId];
-    if (binding && JSON.stringify(binding.roots) !== JSON.stringify(project.roots))
-      throw new Error('Selected project folders changed; review its conversation binding locally.');
+    if (binding && JSON.stringify(binding.roots) !== JSON.stringify(project.roots)) {
+      // Older installations can use a junction pointing at the same live directory.
+      let same = false;
+      try { same = binding.roots.length === project.roots.length &&
+        binding.roots.every((root, i) => realpathSync(root) === realpathSync(project.roots[i])); } catch {}
+      if (!same) throw new Error('Selected project folders changed; review its conversation binding locally.');
+    }
     let threadId = project ? binding?.threadId : this.store.data.coordinator;
     if (threadId && this.loadedCoordinators.has(threadId)) return threadId;
     const instructions = (this.fullAccess ? desktopInstructions : coordinatorInstructions) + (project ? `\nThis conversation is dedicated to project ${JSON.stringify(project.name)} (${project.id}). Discuss and dispatch only this project. Selecting a project is not authorization to start work.` : '\nThis is the General conversation. No project is selected.');
@@ -318,6 +325,8 @@ export class Assistant {
     const threadId = await this.ensureCoordinator(projectId);
     this.assertRunning();
     const runningId = this.active.get(threadId);
+    if (routing?.answerThreadId && (threadId !== routing.answerThreadId || runningId))
+      throw new Error('The original conversation changed. No answer was sent.');
     const roots = this.fullAccess ? project?.roots || [...new Set([this.assistantRoot, ...this.projects.flatMap(p => p.roots)])] : [];
     const conflicts = this.fullAccess ? Object.values(this.store.data.jobs).filter(j => j.id !== runningId && activeStates.has(j.status) && rootsOverlap(j.roots || [], roots)) : [];
     // A General reply reserves every project until it completes. Switching to a
@@ -378,6 +387,10 @@ export class Assistant {
         approvalPolicy: 'never'
       } : {}) });
       job.turnId = result.turn.id;
+      for (const item of Object.values(this.controls.inbox.data.items)) {
+        if (item.asyncQuestionId && item.jobId !== id && this.store.data.jobs[item.jobId]?.threadId === threadId &&
+            !item.answerSubmissionId && isVisible(item)) this.controls.inbox.resolve(item, 'A newer turn started.');
+      }
       // An extremely fast turn may complete before the request response arrives.
       if (job.status === 'dispatching') job.status = 'running';
       this.store.save();
@@ -596,6 +609,56 @@ export class Assistant {
     const job = this.store.data.jobs[record.jobId];
     if (job?.status === 'awaiting_approval') { job.status = 'running'; this.store.save(); }
   }
+  async answerAsyncQuestion(item, requestId, { index, text, replyTo } = {}) {
+    this.assertRunning();
+    const job = this.store.data.jobs[item.jobId];
+    const closed = 'That question is no longer pending. No new work was started.';
+    const active = () => job?.status === 'running' && this.active.get(job.threadId) === job.id;
+    const finished = () => job?.status === 'completed' && !this.active.has(job.threadId);
+    if (!isVisible(item) || item.answerSubmissionId || (!active() && !finished()) ||
+        !this.isCoordinator(job.threadId)) throw Error(closed);
+    const page = await this.rpc.call('thread/turns/list', {
+      threadId: job.threadId, limit: 1, sortDirection: 'desc', itemsView: 'full'
+    });
+    const turn = page.data?.[0];
+    const question = turn?.items?.findLast(i => i.type === 'agentMessage' && i.phase !== 'commentary' &&
+      (i.questions?.length || i.text?.trim()));
+    if (!turn || turn.id !== job.turnId || !['inProgress', 'completed'].includes(turn.status) || question?.id !== item.asyncQuestionId ||
+        choiceRevision(questionChoices(question)) !== choiceRevision(item.choiceQuestions) ||
+        answeredQuestions([turn]).has(item.asyncQuestionId) || !isVisible(item) || item.answerSubmissionId) {
+      this.controls.inbox.resolve(item, 'The question changed or closed.');
+      throw Error(closed);
+    }
+    const selections = item.choiceQuestions.flatMap(q => {
+      const saved = item.choiceSubmissions?.[q.index];
+      if (!saved || (saved.status !== 'saved' && !(index === q.index && saved.requestId === requestId))) return [];
+      if (!q.options.includes(saved.answer)) throw Error('A saved option changed. Open the question again.');
+      return [{ q, saved }];
+    });
+    const remaining = item.choiceQuestions.length - selections.length;
+    if (remaining && index !== undefined) return remaining;
+    const prompt = [...selections.map(({ q, saved }) => `For question ${q.index + 1}: ${q.title}\nMy answer: ${saved.answer}`), text].filter(Boolean).join('\n\n');
+    const routing = { answerThreadId: job.threadId };
+    this.assertRunning();
+    if (!finished() && (!active() || turn.status !== 'inProgress')) throw Error(closed);
+    item.answerSubmissionId = requestId;
+    this.store.save();
+    try {
+      if (active()) {
+        routing.submissionAttempted = true;
+        await this.steer(job, prompt, [], replyTo);
+      } else await this.coordinate(prompt, job.scopeProjectId || null, [], routing, replyTo || job.telegramReplyTo);
+    } catch (error) {
+      if (!routing.submissionAttempted) delete item.answerSubmissionId;
+      else item.nativeAnswerState = 'unknown';
+      this.store.save();
+      throw error;
+    }
+    for (const { saved } of selections) saved.status = 'submitted';
+    item.replySentAt = Date.now();
+    this.controls.inbox.resolve(item, 'Answers submitted to the original conversation.');
+    return 0;
+  }
   async onNotification({ method, params: p }) {
     const jobId = this.active.get(p?.threadId);
     if (!jobId) return;
@@ -604,7 +667,23 @@ export class Assistant {
     if (eventTurnId && job.turnId && eventTurnId !== job.turnId) return;
     if (method === 'turn/started' && !job.turnId) { job.turnId = p.turn.id; this.store.save(); }
     if (method === 'item/completed' && p.item.type === 'agentMessage' && [undefined, null, 'final_answer'].includes(p.item.phase)) {
-      job.output = redact(p.item.text, [this.telegram.token]);
+      if (p.item.text?.trim()) job.output = redact(p.item.text, [this.telegram.token]);
+      if (job.asyncQuestion && (p.item.text?.trim() || p.item.questions?.length)) {
+        if (p.item.id === job.asyncQuestion.id) return;
+        const previous = this.controls.inbox.get(job.asyncQuestion.inboxId);
+        if (previous && !previous.answerSubmissionId) this.controls.inbox.resolve(previous, 'Codex moved on.');
+        delete job.asyncQuestion;
+      }
+      if (p.item.delivery === 'async' && p.item.id && p.item.questions?.length && this.isCoordinator(job.threadId)) {
+        const key = 'job-question:' + job.id + ':' + p.item.id;
+        job.asyncQuestion = { id: p.item.id, inboxId: this.controls.inbox.idFor(key) };
+        // An async question can hold a turn open. Publish it now, exactly once,
+        // and let a later empty final close the turn without reposting it.
+        try {
+          await this.notify(key, job.output || 'Codex needs your input.', { source: 'bridge', kind: 'input', jobId,
+            label: jobLabel(job), asyncQuestionId: p.item.id, choiceQuestions: questionChoices(p.item) });
+        } catch { /* Notification delivery is recorded by Controls. Never replay a possibly sent message. */ }
+      }
       this.store.save();
     }
     if (method !== 'turn/completed' || (job.turnId && job.turnId !== p.turn.id)) return;
@@ -623,6 +702,13 @@ export class Assistant {
     this.store.save();
     try {
       const text = job.output || (p.turn.error ? 'Codex reported an error. Inspect this job locally; no automatic retry.' : `Turn ${job.status}; no final text was returned.`);
+      if (job.status === 'completed' && job.asyncQuestion) {
+        this.store.data.notices[noticeId] = this.controls.inbox.get(job.asyncQuestion.inboxId)?.delivery || 'unknown';
+        this.store.save();
+        return;
+      }
+      const question = this.controls.inbox.get(job.asyncQuestion?.inboxId);
+      if (question) this.controls.inbox.resolve(question, 'The Codex turn ended.');
       await this.notify(job.status === 'completed' ? 'job-update:' + job.id : 'job-check:' + job.id,
         formatCompletion(job, text), { source: 'bridge', kind: job.status === 'completed' ? 'completion' : 'failure', jobId, label: jobLabel(job), imageSource: text });
       this.store.data.notices[noticeId] = 'delivered';
@@ -728,17 +814,17 @@ export class Assistant {
     const nonce = randomBytes(8).toString('hex');
     const choices = [null, ...this.projects.map(p => p.id)];
     const picker = { version: 2, nonce, choices, expiresAt: Date.now() + 30 * 60_000 };
-    const current = this.projects.find(p => p.id === this.store.data.selectedProjectId)?.name ||
-      (this.store.data.selectedProjectId ? 'Unavailable project' : 'General / No project');
     const pages = Math.max(1, Math.ceil(this.projects.length / 6)), page = Math.min(requestedPage, pages - 1);
     const rows = [[{ text: 'Auto · choose per message', callback_data: `project:${nonce}:0` }]];
-    this.projects.slice(page * 6, page * 6 + 6).forEach((p, i) => rows.push([{
+    const buttons = this.projects.slice(page * 6, page * 6 + 6).map((p, i) => ({
       text: (p.id === this.store.data.selectedProjectId ? '✓ ' : '') + redact(p.name, [this.telegram.token]).slice(0, 76),
-      callback_data: `project:${nonce}:${page * 6 + i + 1}` }]));
-    rows.push([...(page ? [{ text: 'Back', callback_data: 'ctl:projects:' + (page - 1) }] : []),
+      callback_data: `project:${nonce}:${page * 6 + i + 1}` }));
+    rows.push(...projectRows(buttons));
+    rows.push([...(page ? [{ text: 'Previous', callback_data: 'ctl:projects:' + (page - 1) }] : []),
       { text: 'Home', callback_data: 'ctl:home' },
       ...(page + 1 < pages ? [{ text: 'Next', callback_data: 'ctl:projects:' + (page + 1) }] : [])]);
-    picker.messageId = await this.controls.panel(`Routing${pages > 1 ? ' · ' + (page + 1) + '/' + pages : ''}\nCurrent project: ${this.store.data.generalDestination ? 'General' : this.store.data.selectedProjectId ? current : 'Auto'}\n\nPick a project for new messages, or let Auto choose each time.${this.context?.snapshot.status === 'stale' ? '\n\nProject list could not refresh. Try again later.' : ''}`,
+    const hint = this.controls.replyDestinationText('Tap a project for new messages.');
+    picker.messageId = await this.controls.panel(`Set project${pages > 1 ? ' · ' + (page + 1) + '/' + pages : ''}\nCurrent: ${this.controls.homeDestination()}\n\n${hint}${this.context?.snapshot.status === 'stale' ? '\n\nProject list could not refresh. Try again later.' : ''}`,
       { inline_keyboard: rows }, message, 'projects');
     this.store.data.projectPicker = picker;
     this.store.save();
@@ -765,8 +851,7 @@ export class Assistant {
     delete this.store.data.generalDestination;
     delete this.store.data.projectPicker;
     this.store.save();
-    try { await this.telegram.call('answerCallbackQuery', { callback_query_id: q.id, text: project ? redact('Selected ' + project.name, [this.telegram.token]).slice(0, 180) : 'Auto routing on' }); }
-    catch { /* Context is already saved; do not undo or replay the selection. */ }
+    this.controls.acknowledge(q);
     await this.controls.open('home', q.message);
   }
   async handleUpdate(update) {
@@ -836,6 +921,13 @@ export class Assistant {
       if (selectedItem && isVisible(selectedItem)) replyId = pendingReply;
       else this.controls.clearReplyDestination();
     }
+    // A project on the browser is only a folder being inspected. Wait for
+    // a selection before handing plain text or photos to any conversation.
+    // Explicit quotes and a selected one-message reply already have a target.
+    if (!replyId && !jobCommand) {
+      const hint = this.controls.browsingHint();
+      if (hint) return this.controls.help('Nothing was sent. ' + hint + ' Then resend your message.');
+    }
     const question = this.questionReplies.get(replyId);
     if (replyId === pendingReply && !question) this.controls.clearReplyDestination();
     if (question) {
@@ -895,6 +987,20 @@ export class Assistant {
       await this.send(`Job ${job.id} released by you. This acknowledges your inspection; it does not verify that external work stopped. Send a new instruction to continue.`); return;
     }
     const replyJob = this.store.data.jobs[this.store.data.replies[replyId]];
+    const asyncReply = replyJob && Object.values(this.controls.inbox.data.items).find(i =>
+      i.jobId === replyJob.id && i.asyncQuestionId && i.notificationMessages?.[replyId]);
+    if (asyncReply) {
+      const item = asyncReply;
+      if (!isVisible(item) || item.answerSubmissionId)
+        return this.controls.help('That question is closed or already answered. No message was sent.');
+      if (image) return this.controls.help('This question needs a text answer. Reply to the question with text.');
+      this.serial = this.serial.catch(() => {}).then(async () => {
+        await this.answerAsyncQuestion(item, String(update.update_id), { text, replyTo: m.message_id });
+        await this.controls.refreshChoiceMarkup(item);
+        await this.controls.refreshClosedInboxPanels();
+      }).catch(() => this.controls.help('I could not confirm this answer. Check the original chat before retrying.'));
+      return;
+    }
     if (replyJob && !replyJob.threadId && !replyJob.projectId && !replyJob.scopeProjectId) {
       await this.controls.help('That task failed before a conversation was created. Inspect it with /status and choose its project before sending a fresh instruction. Your reply was not sent to General.'); return;
     }

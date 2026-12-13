@@ -18,7 +18,7 @@ export function displayMessage(text) {
   return envelope?.[1].trim() || text;
 }
 
-export function alertBody(item) {
+export function alertBody(item, { replyPrompt = false } = {}) {
   const body = item.text || '';
   if (item.source === 'bridge' && item.label === 'General' && item.kind === 'completion' && body === item.imageSource) return body;
   const heading = alertHeading(item);
@@ -26,7 +26,16 @@ export function alertBody(item) {
   const original = blank < 0 ? '' : body.slice(0, blank);
   if (original && (original === item.label || original.startsWith(item.label + ' — ') || original === 'Approval needed · ' + item.label)) {
     const detail = item.kind === 'failure' && original.startsWith(item.label + ' — ') ? original.slice(item.label.length + 3) : '';
-    return alertHeading(item, detail || alertNames[item.kind]) + body.slice(blank);
+    let content = body.slice(blank);
+    // Older saved desktop cards include a generated reply instruction. Keep
+    // the actual message intact and use only the cue for the current view.
+    if (item.source === 'desktop' && original.startsWith(item.label + ' — ')) {
+      const cue = item.kind === 'input' && !replyPrompt ? '\n\nUse Telegram’s Reply on this question.' : '';
+      content = content.replace(/\n\nReply here to (?:continue|answer in this conversation)\.$/, cue);
+    }
+    if (replyPrompt && item.questionKey && item.kind === 'input')
+      content = content.replace(/Reply here with your answer\. This request expires in 30 minutes\.$/, 'This request expires in 30 minutes.');
+    return alertHeading(item, detail || alertNames[item.kind]) + content;
   }
   return heading + '\n\n' + body;
 }

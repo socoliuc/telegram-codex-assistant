@@ -1,3 +1,5 @@
+import { redact } from './core.mjs';
+
 // These IDs come only from delivered bot notifications. Retain their source
 // routes after removal, so a delayed reply can never fall through to General.
 export function indexReplyIds(controls) {
@@ -19,8 +21,15 @@ export function notificationIds(controls, item, replyIds = indexReplyIds(control
 
 export async function cleanupNotification(controls, item, limit, replyIds) {
   item.notificationMessages ||= {};
+  const answers = item.replySentAt && item.choiceQuestions?.map(q => {
+    const claim = item.choiceSubmissions?.[q.index];
+    return claim?.status === 'submitted' ? q.title + '\n' + claim.answer : null;
+  });
+  const receipt = answers?.length && answers.every(Boolean) &&
+    redact([item.label, 'Answer sent', ...answers].join('\n\n'), [controls.a.telegram.token]);
   return cleanupMessages(controls, item.notificationMessages, notificationIds(controls, item, replyIds), limit,
-    { deleteRequested: item.status === 'reviewed' && item.removeReviewedNotification });
+    { deleteRequested: item.status === 'reviewed' && item.removeReviewedNotification,
+      receiptFor: id => receipt && receipt.length <= 3900 && item.choiceMarkup?.[id]?.multipart === false && receipt });
 }
 
 export async function cleanupPanel(controls, id) {
@@ -39,7 +48,7 @@ export async function cleanupHousekeeping(controls, id) {
   return cleanupMessages(controls, { [id]: record.cleanup }, [String(id)], 1, { editable: record.kind === 'help' });
 }
 
-async function cleanupMessages(controls, messages, ids, limit, { editable = true, deleteRequested = false } = {}) {
+async function cleanupMessages(controls, messages, ids, limit, { editable = true, deleteRequested = false, receiptFor } = {}) {
   const { inbox, store, a } = controls;
   let count = 0;
   for (const id of ids) {
@@ -75,7 +84,10 @@ async function cleanupMessages(controls, messages, ids, limit, { editable = true
       if (!editable) {
         entry.status = 'manual'; entry.handledAt = inbox.now(); delete entry.retryAt; store.save(); continue;
       }
-      await a.telegram.call('editMessageReplyMarkup', { ...payload, reply_markup: { inline_keyboard: [] } });
+      const receipt = receiptFor?.(id);
+      const reply_markup = { inline_keyboard: [] };
+      if (receipt) await a.telegram.call('editMessageText', { ...payload, reply_markup, text: receipt, link_preview_options: { is_disabled: true } });
+      else await a.telegram.call('editMessageReplyMarkup', { ...payload, reply_markup });
       entry.status = 'closed'; entry.handledAt = inbox.now(); delete entry.retryAt;
     } catch (error) {
       if (error.telegramReason === 'message-missing' || error.telegramReason === 'message-unchanged') {

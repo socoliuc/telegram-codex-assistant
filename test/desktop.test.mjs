@@ -61,6 +61,91 @@ test('an existing chat returns only its Telegram-requested reply when desktop st
   } finally { f.cleanup(); }
 });
 
+test('a verified direct reply survives restart and pagination without switching to a newer turn', async () => {
+  const f = fixture();
+  try {
+    f.put('source', 'a', 'older');
+    await f.monitor.reply({ threadId: 'source', hostId: 'local', projectId: 'a', kind: 'chat' }, 'Check', 701);
+    const request = f.store.data.desktopSubmissions['701'];
+    f.put('source', 'a', 'requested', 'inProgress');
+    const target = f.histories.get('source');
+    target.turns[0].items = [{ type: 'userMessage', content: [{ type: 'text', text: request.requestMarker }] }];
+    await f.monitor.scanRequestedReplies();
+    assert.equal(request.resultTurnId, 'requested');
+    target.turns[0] = { id: 'requested', nextItemCursor: 'earlier', status: 'completed', items: [
+      { type: 'agentMessage', phase: 'final_answer', text: 'Original result' }
+    ] };
+    target.turns.unshift({ id: 'different', status: 'completed', items: [
+      { type: 'userMessage', content: [{ type: 'text', text: request.requestMarker }] },
+      { type: 'agentMessage', phase: 'final_answer', text: 'Wrong result' }
+    ] });
+    const store = new StateStore(f.store.file);
+    const monitor = new DesktopMonitor({ tools: f.tools, store, send: f.monitor.send, loadProjects: () => [] });
+    await monitor.scanRequestedReplies();
+    await monitor.scanRequestedReplies();
+    assert.equal(store.data.desktopSubmissions['701'].resultTurnId, 'requested');
+    assert.ok(store.data.desktopSubmissions['701'].replyObservedAt);
+    assert.equal(f.sent.length, 1);
+    assert.match(f.sent[0].text, /Original result/);
+  } finally { f.cleanup(); }
+});
+
+test('only a matching confirmed terminal receipt retires an out-of-window direct watch', async () => {
+  const f = fixture();
+  try {
+    f.put('source', 'a', 'older');
+    await f.monitor.reply({ threadId: 'source', hostId: 'local', projectId: 'a', kind: 'chat' }, 'Check', 701);
+    const request = f.store.data.desktopSubmissions['701'];
+    request.resultTurnId = 'out-of-window';
+    const key = 'desktop:local:source:out-of-window:terminal';
+    const item = f.monitor.inbox.observe(key, { source: 'desktop', kind: 'completion', label: 'Task', text: 'Ready',
+      route: { threadId: 'source', turnId: request.resultTurnId } });
+    item.delivery = f.store.data.notices[key] = 'delivered';
+    let reads = 0;
+    f.tools.read = async () => { reads++; return f.histories.get('source'); };
+    await f.monitor.scanRequestedReplies();
+    assert.equal(request.replyObservedAt, undefined);
+    item.messageIds = [91];
+    await f.monitor.scanRequestedReplies();
+    assert.ok(request.replyObservedAt);
+    assert.equal(reads, 1);
+    assert.equal(f.sent.length, 0);
+  } finally { f.cleanup(); }
+});
+
+test('direct desktop questions bypass a held discovery, once, before the final reply', async () => {
+  const f = fixture();
+  try {
+    f.put('source', 'a', 'older');
+    await f.monitor.reply({ threadId: 'source', hostId: 'local', projectId: 'a', kind: 'chat' }, 'Ask me', 702);
+    const request = f.store.data.desktopSubmissions['702'];
+    request.telegramReplyTo = 77;
+    f.put('source', 'a', 'requested', 'inProgress', 'Fruit?\n- Pear\n- Apple');
+    const turn = f.histories.get('source').turns[0];
+    turn.items[0].id = 'call_fruit';
+    const key = 'desktop:local:source:requested:question:call_fruit';
+    const item = f.monitor.inbox.observe(key, { source: 'desktop', kind: 'input', label: 'A', text: 'Fruit?',
+      route: { threadId: 'source', turnId: turn.id, questionItemId: 'call_fruit', direct: false } });
+    item.delivery = f.store.data.notices[key] = 'held';
+    turn.items.unshift({ type: 'functionCallOutput', namespace: 'codex_app', name: 'send_message_to_thread',
+      output: { text: `<codex_delegation>\n<source_thread_id>sender</source_thread_id>\n<input>${request.requestMarker} in this conversation:</input></codex_delegation>` } });
+    f.tools.list = async () => { throw new Error('Desktop discovery unavailable'); };
+    await f.monitor.scan();
+    await f.monitor.scan();
+    assert.equal(f.sent.length, 1);
+    assert.equal(item.route.direct, true);
+    assert.equal(item.route.telegramReplyTo, 77);
+    assert.deepEqual(item.choiceQuestions[0].options, ['Pear', 'Apple']);
+    assert.equal(request.replyObservedAt, undefined);
+    turn.status = 'completed';
+    turn.items.push({ type: 'agentMessage', phase: 'final_answer', text: 'Received Apple' });
+    await f.monitor.scan();
+    assert.equal(f.sent.length, 2);
+    assert.match(f.sent[1].text, /Received Apple/);
+    assert.ok(request.replyObservedAt);
+  } finally { f.cleanup(); }
+});
+
 test('desktop completion routes remain tied to original projects across restart and selection changes',async()=>{
   const f=fixture();try{
     f.put('desktop-a','a','a-1');f.put('desktop-b','b','b-1');

@@ -12,6 +12,7 @@ import { imageReferences, prepareImages, renderAttachedImages } from './outgoing
 
 const button = (text, action) => ({ text, callback_data: 'ctl:' + action });
 const homeButton = button('Home', 'home');
+const inboxPageSize = 3;
 const mediaDeliveryNote = item => ({
   unknown: '\n\nImage delivery is unconfirmed; it has not been retried.',
   partial: '\n\nOpen the original reply in Codex for the remaining images.'
@@ -40,7 +41,7 @@ export class Controls {
       projectId: item.route.reportedProjectId, cwd: item.route.imageRoots?.[0] });
     const cwd = origin?.cwd || item.route?.imageRoots?.[0], split = item.label?.indexOf(' · ') ?? -1;
     if (item.source !== 'desktop' || !cwd || split < 0) return item;
-    const project = projectForChat(this.a.projects, cwd, origin?.projectId);
+    const project = projectForChat(this.a.projects, cwd, origin?.projectId, item.route?.threadId);
     const needsOrigin = !origin && project?.id !== (item.route.projectId || undefined);
     const name = needsOrigin ? 'Project unverified' : project?.name || 'General';
     const displayLabel = redact(name + item.label.slice(split), [this.a.telegram.token]);
@@ -127,21 +128,23 @@ export class Controls {
         delete this.inbox.data.homePanelId; this.store.save();
         target = undefined; id = await render();
       }
-      if (id && !this.inbox.data.panels[String(id)]?.dismissedAt) {
-        let changed = this.inbox.data.homePanelId !== String(id);
-        this.inbox.data.homePanelId = String(id);
-        for (const oldId of new Set(replaced.filter(Boolean).map(String))) {
-          const old = this.inbox.data.panels[oldId];
-          if (!old || old.dismissedAt || oldId === String(id)) continue;
-          old.dismissedAt = this.inbox.now(); old.expiresAt = 0;
-          old.cleanup = { sentAt: old.sentAt, deleteRequested: true };
-          changed = true;
-        }
-        if (changed) this.store.save();
-      }
+      this.activatePanel(id, replaced);
       return id;
     };
     return this.queuePanel(run);
+  }
+  activatePanel(id, replaced) {
+    if (!id || this.inbox.data.panels[String(id)]?.dismissedAt) return;
+    let changed = this.inbox.data.homePanelId !== String(id);
+    this.inbox.data.homePanelId = String(id);
+    for (const oldId of new Set(replaced.filter(Boolean).map(String))) {
+      const old = this.inbox.data.panels[oldId];
+      if (!old || old.dismissedAt || oldId === String(id)) continue;
+      old.dismissedAt = this.inbox.now(); old.expiresAt = 0;
+      old.cleanup = { sentAt: old.sentAt, deleteRequested: true };
+      changed = true;
+    }
+    if (changed) this.store.save();
   }
   queuePanel(run) {
     const pending = this.openSerial.catch(() => {}).then(run);
@@ -163,6 +166,21 @@ export class Controls {
     const id = this.inbox.data.nextReplyMessageId;
     return id && Object.values(this.inbox.data.items).find(item => item.notificationMessages?.[id]);
   }
+  homeDestination() {
+    const { selectedProjectId, generalDestination } = this.store.data;
+    if (!selectedProjectId) return generalDestination ? 'General' : 'Auto';
+    const project = this.a.projects.find(p => p.id === selectedProjectId);
+    return project ? short(redact(project.name, [this.a.telegram.token]), 100) : 'Unavailable project';
+  }
+  browsingHint() {
+    const { panels, homePanelId } = this.inbox.data;
+    const panel = panels[homePanelId];
+    if (!panel || panel.dismissedAt) return;
+    if (panel.view === 'projects') return 'Tap a project first, or tap Home.';
+    if (['browse', 'chat-list', 'chat-unavailable'].includes(panel.view) ||
+        (panel.view === 'chat-active' && !this.store.data.activeChat))
+      return 'Open a chat first, or tap Home.';
+  }
   replyDestinationText(fallback) {
     if (this.inbox.data.nextReplyMessageId === unconfirmedReply) return 'Open the reply again, or tap Home.';
     const pending = this.pendingReplyItem();
@@ -172,7 +190,7 @@ export class Controls {
     if (pending?.kind === 'input') return 'The selected question has closed. Tap Home or open another reply.';
     return fallback;
   }
-  buttons(item) {
+  buttons(item, { details = false } = {}) {
     if (!isVisible(item)) return { inline_keyboard: [] };
     const rows = [], questions = item.choiceQuestions || [];
     const submitted = item.answerSubmissionId || item.replySentAt;
@@ -189,13 +207,14 @@ export class Controls {
     }
     // Question cards contain only the actual answers. Management stays in /menu.
     if (item.kind === 'input') return { inline_keyboard: rows };
-    rows.push([button(this.replyable(item) ? 'Open & reply' : 'Details', 'item:' + item.id)]);
+    if (!details) rows.push([button(this.replyable(item) && !item.route?.nativeWaiting && item.kind !== 'approval'
+      ? 'Open & reply' : 'Details', 'item:' + item.id)]);
     if (needsAttention(item) && isOpen(item) && item.source === 'desktop') rows.push([button('Remind me in 1 hour', 'snooze:' + item.id)]);
     if (!['input', 'approval'].includes(item.kind)) rows.push([button('Review & clear', 'review-clear:' + item.id)]);
     rows.push([homeButton]);
     return { inline_keyboard: rows };
   }
-  questionText(item) {
+  questionText(item, selected = false) {
     if (item.kind !== 'input' || !item.choiceQuestions?.some(q => q.options.length)) return null;
     item = this.forDisplay(item);
     if (!isOpen(item)) return `${alertHeading(item, 'Question closed')}\n\n${short(item.resolution || 'This question is no longer pending.', 1500)}`;
@@ -208,7 +227,9 @@ export class Controls {
     }).join('\n\n');
     const footer = item.nativeAnswerState === 'collected' ? 'Saved. Waiting for the remaining answers before sending to Codex.' :
       ['sending', 'unknown'].includes(item.nativeAnswerState) ? 'Answer delivery is unconfirmed. Check Codex before retrying.' :
-      submitted ? 'Your answer was sent. Waiting for Codex to reflect it.' : 'Choose an answer below, or reply in your own words.';
+      submitted ? 'Your answer was sent. Waiting for Codex to reflect it.' :
+        selected ? '✎ Tap an answer or type one reply now. Home cancels.' :
+          'Tap an answer or use Telegram’s Reply on this question.';
     const media = mediaDeliveryNote(item);
     const skipped = item.imageSkipped ? `\n\n${item.imageSkipped} ${item.imageSkipped === 1 ? 'image could' : 'images could'} not be attached. See the original reply in Codex.` : '';
     return renderAttachedImages(`${alertHeading(item, submitted ? 'Answer sent' : 'Question')}\n\n${questions}\n\n${footer}${media}${skipped}`, item.mediaDelivery?.sources || []);
@@ -220,6 +241,7 @@ export class Controls {
     item.notificationMessages ||= {};
     item.notificationMessages[id] ||= { sentAt: message.date ? message.date * 1000 : this.inbox.now() };
     if (metadata.forceReply) item.notificationMessages[id].forceReply = true;
+    if (metadata.fullUpdate) item.notificationMessages[id].fullUpdate = true;
     item.messageIds = [...new Set([...(item.messageIds || []), id])].slice(-20);
     if (item.choiceQuestions?.some(q => q.options.length) && !item.mediaMessageIds?.includes(id)) {
       item.choiceMarkup ||= {};
@@ -330,7 +352,7 @@ export class Controls {
     }
     finally { this.preparingClaims.delete(claim); this.store.save(); }
   }
-  async item(id) {
+  async item(id, originId) {
     this.clearReplyDestination();
     const item = this.inbox.get(id);
     if (!item) return this.a.send('That inbox item is no longer available. Open /inbox for current requests.');
@@ -350,7 +372,7 @@ export class Controls {
           return this.open(needsAttention(item) ? 'attention:0' : 'updates:0');
         }
       }
-      let keyboard = this.buttons(item);
+      let keyboard = this.buttons(item, { details: true });
       const native = item.questionKey && this.a.pending.get(item.questionKey);
       if (item.kind === 'approval' && native) keyboard = { inline_keyboard: [[
         { text: 'Approve once', callback_data: 'approve:' + item.questionKey },
@@ -367,13 +389,20 @@ export class Controls {
         this.inbox.data.nextReplyMessageId = unconfirmedReply;
         this.store.save();
       }
-      await this.sendItem(item, status, keyboard, (message, metadata) => {
+      const record = (message, metadata) => {
         if (selectFirst) {
           this.inbox.data.nextReplyMessageId = String(message.message_id);
           selectFirst = false;
         }
         this.record(item, message, metadata);
-      }, { silent: true, replyPrompt: selectReply });
+      };
+      // When the whole update is already visible, quote it instead of posting
+      // the same result twice. A brief alert or Inbox row still opens full text.
+      if (selectReply && item.kind === 'completion' && item.notificationMessages?.[originId]?.fullUpdate) {
+        const label = this.forDisplay(item).displayLabel || item.label || 'General';
+        await this.a.send(short(label, 200) + '\n\n✎ Type one reply now. Home cancels.', item.jobId,
+          keyboard, record, { silent: true, replyTo: Number(originId) });
+      } else await this.sendItem(item, status, keyboard, record, { silent: true, replyPrompt: selectReply });
       if (held && item.deliveryClaim === claim) item.delivery = 'delivered';
     } catch (error) { if (held && item.deliveryClaim === claim) item.delivery = 'unknown'; throw error; }
     finally { if (held && item.deliveryClaim === claim) { this.store.data.notices[item.key] = item.delivery; this.store.save(); } }
@@ -450,20 +479,23 @@ export class Controls {
     // question snapshot even if a source update arrives during the API request.
     if (prepared) item.imageSkipped = renderedItem.imageSkipped = prepared.skipped;
     const display = this.forDisplay(renderedItem);
-    let body = chatReply && item.source === 'desktop' ? (display.displayLabel || item.label) + '\n\n' + source : alertBody(display);
+    const showOrigin = chatReply && (item.source === 'desktop' || item.label !== 'General' || !this.store.data.generalDestination);
+    let body = showOrigin ? (display.displayLabel || item.label || 'General') + '\n\n' + source : alertBody(display, { replyPrompt });
     if (attempted()) renderedSource = renderAttachedImages(source, item.mediaDelivery.sources || []);
     const sourceStart = source ? body.lastIndexOf(source) : -1;
     if (sourceStart >= 0) body = body.slice(0, sourceStart) + displayMessage(renderedSource) + body.slice(sourceStart + source.length);
-    const questionText = this.questionText(renderedItem);
+    const questionText = this.questionText(renderedItem, replyPrompt);
     const choiceSignature = questionText ? JSON.stringify([this.buttons(renderedItem), questionText]) : undefined;
     if (questionText) body = renderAttachedImages(questionText, prepared?.sources || item.mediaDelivery?.sources || []);
-    if (brief && !chatReply && body.length > 800) body = body.slice(0, 700) + '\n\nTap Open & reply for the full update.';
+    const truncated = brief && !chatReply && body.length > 800;
+    if (truncated) body = body.slice(0, 700) + '\n\nTap Open & reply for the full update.';
     if (!questionText && prepared?.skipped) body += `\n\n${prepared.skipped} ${prepared.skipped === 1 ? 'image could' : 'images could'} not be attached. See the original reply in Codex.`;
     if (!questionText) body += mediaDeliveryNote(renderedItem);
-    const text = body + (questionText ? '' : status) + (replyPrompt ? '\n\nType your reply here, or tap Home to cancel.' : '');
+    const text = body + (questionText ? '' : status + (replyPrompt ? '\n\n✎ Type one reply now. Home cancels.' : ''));
     const multipart = splitText(redact(text, [this.a.telegram.token])).length > 1;
     const recordText = (message, multipart = false) => record?.(message,
-      { multipart, ...(choiceSignature ? { choiceSignature } : {}), ...(keyboard?.force_reply ? { forceReply: true } : {}) });
+      { multipart, ...(proactive && item.kind === 'completion' && !truncated && !multipart ? { fullUpdate: true } : {}),
+        ...(choiceSignature ? { choiceSignature } : {}), ...(keyboard?.force_reply ? { forceReply: true } : {}) });
     if (proactive && item.deliveryClaim === claim && item.delivery === 'preparing') {
       // No Telegram attempt happened during the bounded wait. Only the actual
       // send boundary becomes non-recoverable after an unknown outcome.
@@ -513,37 +545,42 @@ export class Controls {
     if (view === 'home') {
       const panel = this.inbox.data.panels[String(message?.message_id)];
       clearAction = panel?.clearAction || 'clear-chat:' + randomBytes(8).toString('hex');
-      const destination = selected?.name || (this.store.data.selectedProjectId ? 'Unavailable project' :
-        this.store.data.generalDestination ? 'General' : 'Auto');
-      const hint = this.store.data.selectedProjectId && !selected ? 'Choose a project or switch to Auto.' :
-        selected || this.store.data.generalDestination ? 'Type below, or tap Chats to continue a conversation.' :
-          'Type below. I’ll ask if the project is unclear.';
-      text = `Home\nSend to: ${short(destination, 100)}\n\n${hint}`;
+      const { selectedProjectId, generalDestination } = this.store.data;
+      // Telegram Web sizes the keyboard to the longest line in the bubble.
+      // A separate short cue squeezes Updates and wraps the Inbox count.
+      text = `Home\nSend to: ${this.homeDestination()}`;
+      if (selectedProjectId && !selected) text += '\nTap Set project or Auto.';
+      else {
+        text += '  ·  ✎ Type now';
+        if (!selected && !generalDestination) text += '\nI’ll ask if the project is unclear.';
+      }
       if (this.a.desktop?.health?.status === 'unavailable') text += '\n\nDesktop updates are offline. Check Connection in More.';
-      rows = [[button('Chats', 'browse'), button('Project', 'projects')],
-        [button('General', 'general'), button('Auto', 'auto')],
-        [button(attention.length ? `Inbox (${attention.length})` : 'Inbox', 'attention:0'), button('Updates', 'updates:0')],
-        [button('Running', 'running'), button('More', 'more')], [button('Clear chat', clearAction)]];
+      rows = [[button('Chats', 'browse')],
+        [button('Set project', 'projects'), (!generalDestination || selectedProjectId) && button('General', 'general'),
+          (selectedProjectId || generalDestination) && button('Auto', 'auto')].filter(Boolean),
+        [button(attention.length ? `Inbox (${attention.length})` : 'Inbox', 'attention:0'), button('Updates', 'updates:0'), button('More', 'more')],
+        [button('Clear chat', clearAction)]];
       if (this.activity.mode === 'paused') rows.push([button('Alerts off', 'settings')]);
     } else if (view === 'more') {
       text = 'More\n\nAlerts: ' + this.activity.status().label;
       rows = [[button('Alert settings', 'settings'), button('Connection', 'health')],
-        [button('Cleanup', 'cleanup')], [homeButton]];
+        [button('Running', 'running'), button('Cleanup', 'cleanup')], [homeButton]];
     } else if (/^(attention|snoozed|updates):\d+$/.test(view)) {
       const [filter, rawPage] = view.split(':');
-      const items = this.inbox.list(filter), pages = Math.max(1, Math.ceil(items.length / 5));
-      const page = Math.min(Number(rawPage), pages - 1), pageItems = items.slice(page * 5, page * 5 + 5);
+      const items = this.inbox.list(filter), pages = Math.max(1, Math.ceil(items.length / inboxPageSize));
+      const page = Math.min(Number(rawPage), pages - 1), pageItems = items.slice(page * inboxPageSize, (page + 1) * inboxPageSize);
       if (explicit && pageItems.some(item => this.forDisplay(item).needsOrigin)) {
         await this.verifyLegacyOrigins(pageItems);
         return this.show(view, message);
       }
       const shown = pageItems.map(i => this.forDisplay(i));
       text = `${filter === 'attention' ? 'Inbox' : filter === 'snoozed' ? 'Snoozed requests' : 'Recent updates'} · ${items.length}${pages > 1 ? '   Page ' + (page + 1) + '/' + pages : ''}\n\n` +
-        (filter === 'attention' ? 'Questions, approvals, and tasks to check.\n\n' : '') +
-        (shown.map((item, i) => `${page * 5 + i + 1}. ${short(alertHeading(item), 140)} · ${this.age(item.createdAt)}${item.replySentAt ? ' · reply sent' : ''}${['sending', 'unknown'].includes(item.delivery) ? ' · delivery unconfirmed' : ''}\n${short(alertPreview(item), 140)}`).join('\n\n') ||
+        (shown.map((item, i) => `${i + 1}. ${short(alertHeading(item), 70)} · ${this.age(item.createdAt)}${item.replySentAt ? ' · reply sent' : ''}${['sending', 'unknown'].includes(item.delivery) ? ' · delivery unconfirmed' : ''}\n${short(alertPreview(item).replace(/\s+/g, ' '), 55)}`).join('\n\n') ||
         (filter === 'attention' ? 'No open requests in the inbox.' : 'Nothing here yet.'));
-      text += '\n\n' + this.freshness();
-      rows = shown.map((item, i) => [button(`${page * 5 + i + 1}. ${short(alertHeading(item).split('\n')[0], 52)}`, 'item:' + item.id)]);
+      if (shown.length) text += '\n\nTap a number to open.';
+      const warning = this.freshness(true);
+      if (warning) text += '\n\n' + warning;
+      rows = shown.length ? [shown.map((item, i) => button(String(i + 1), 'item:' + item.id))] : [];
       if (pages > 1) rows.push([...(page ? [button('Previous', filter + ':' + (page - 1))] : []), ...(page + 1 < pages ? [button('Next', filter + ':' + (page + 1))] : [])]);
       if (filter === 'attention' && snoozed.length) rows.push([button(`Snoozed · ${snoozed.length}`, 'snoozed:0')]);
       rows.push([button('↻ Refresh', view), filter === 'snoozed' ? button('‹ Inbox', 'attention:0') : homeButton]);
@@ -592,7 +629,8 @@ export class Controls {
     } else return;
     if (view !== 'home') {
       const active = this.store.data.activeChat;
-      const destination = this.replyDestinationText(active?.label ? 'Messages go to ' + short(active.label, 200) + '.' : '');
+      const destination = this.replyDestinationText(active?.label ? 'Messages go to ' + short(active.label, 200) + '.' :
+        'Send to: ' + this.homeDestination());
       if (destination) text += '\n\n' + destination;
     }
     return this.panel(text, { inline_keyboard: rows }, message, view, undefined, { cleanupOffer, clearAction });
@@ -624,17 +662,19 @@ export class Controls {
     void this.flush().catch(() => {});
     return this.open(scope === 'bot' ? 'home' : scope === 'all' ? panel.view : 'cleanup', q.message);
   }
-  freshness() {
+  freshness(warningsOnly = false) {
     const health = this.a.desktop?.health;
     const stale = !health?.lastScanAt || this.inbox.now() - Date.parse(health.lastScanAt) > 120_000;
-    const status = stale ? 'not current' : health.status === 'limited' ? 'recent local events only' :
-      health.status === 'connected' ? 'connected' : 'not current';
+    const connected = !stale && health.status === 'connected';
+    if (warningsOnly && connected && !health.readFailures) return '';
+    const status = connected ? (health.mode === 'catalog-changes' ? 'watching recent chats' : 'connected') :
+      !stale && health.status === 'limited' ? 'recent local events only' : 'not current';
     return `Desktop monitoring: ${status}${health?.lastScanAt ? ' · checked ' + this.age(Date.parse(health.lastScanAt)) : ''}${health?.readFailures ? ` · ${health.readFailures} chats unavailable` : ''}.`;
   }
   age(at) { const minutes = Math.max(0, Math.floor((this.inbox.now() - at) / 60_000)); return minutes < 1 ? 'just now' : minutes < 60 ? `${minutes}m ago` : `${Math.floor(minutes / 60)}h ago`; }
   async panel(text, keyboard, message, view, options = { silent: true }, metadata = {}) {
     const rows = [...(keyboard?.inline_keyboard || [])], last = rows.at(-1);
-    if (!['home', 'browse', 'chat-list', 'chat-active', 'projects'].includes(view)) {
+    if (!['home', 'browse', 'chat-list', 'chat-active', 'chat-unavailable', 'projects'].includes(view)) {
       const close = button('Close', 'close');
       if (last?.length < 3 && last.some(b => ['ctl:home', 'ctl:more'].includes(b.callback_data))) rows[rows.length - 1] = [...last, close];
       else rows.push([close]);
@@ -775,11 +815,16 @@ export class Controls {
         return;
       }
     }
+    if (verb === 'item' && panel && (panel.dismissedAt || panel.expiresAt <= this.inbox.now() ||
+        !JSON.parse(panel.signature || '[]')[1]?.inline_keyboard?.flat().some(b => b.callback_data === q.data)))
+      return this.confirm(q, 'That list changed. Open the request again.');
+    if (verb === 'item' && this.inbox.data.nextReplyMessageId && this.pendingReplyItem()?.id === value &&
+        isVisible(this.inbox.get(value))) return this.confirm(q, this.replyDestinationText('Type your reply now.'));
     this.acknowledge(q);
     if (verb === 'close') return this.dismissPanel(q.message);
     if (verb === 'hide') return this.housekeeping.dismiss(q.message?.message_id);
     if (panel?.dismissedAt) return;
-    if (verb === 'item') return this.item(value);
+    if (verb === 'item') return this.item(value, panel ? undefined : id);
     if (verb === 'snooze') { this.inbox.snooze(value); return this.open('snoozed:0', q.message); }
     if (verb === 'review' || verb === 'review-clear') {
       if (this.inbox.review(value, { removeNotification: verb === 'review-clear' })) await this.refreshChoiceMarkup(this.inbox.get(value));
@@ -868,7 +913,9 @@ export class Controls {
       try {
         this.a.assertRunning();
         let remaining = 0;
-        if (item.source === 'desktop') {
+        if (item.asyncQuestionId) {
+          remaining = await this.a.answerAsyncQuestion(item, requestId, { index: questionIndex });
+        } else if (item.source === 'desktop') {
           if (!this.a.desktop) throw new Error('Desktop connection is unavailable.');
           const result = await this.a.desktop.reply(item.route, answer, requestId, [], { revision, questionIndex, optionIndex });
           remaining = result.remaining || 0;
@@ -880,14 +927,14 @@ export class Controls {
           nativeAttempted = true;
           remaining = await this.a.answerQuestion({ key: item.questionKey, questionId: item.questionId }, answer);
         }
-        if ((!remaining || item.source === 'bridge') && notificationIds(this, item).includes(this.inbox.data.nextReplyMessageId))
+        if ((!remaining || (item.source === 'bridge' && !item.asyncQuestionId)) && notificationIds(this, item).includes(this.inbox.data.nextReplyMessageId))
           this.clearReplyDestination();
         claim.status = remaining ? 'saved' : 'submitted'; this.store.save();
         await this.confirm(q, remaining ? `Saved: ${answer}. ${remaining} more ${remaining === 1 ? 'answer' : 'answers'} needed.` : `Sent to ${this.forDisplay(item).displayLabel || item.label || 'the original conversation'}.`);
       } catch (error) {
         const submitted = this.store.data.desktopSubmissions?.[requestId];
         if (!['saved', 'submitted'].includes(claim.status)) {
-          if (submitted || nativeAttempted) claim.status = submitted?.status === 'submitted' ? 'submitted' : 'unknown';
+          if (submitted || nativeAttempted || item.answerSubmissionId === requestId) claim.status = submitted?.status === 'submitted' ? 'submitted' : 'unknown';
           else delete item.choiceSubmissions[questionIndex]; // No submission was attempted; a read failure can be retried.
         }
         this.store.save();
@@ -901,7 +948,7 @@ export class Controls {
       }
     };
     // Native input unblocks its waiting job, so it must bypass queued starts.
-    if (item.source === 'bridge') return execute();
+    if (item.source === 'bridge' && !item.asyncQuestionId) return execute();
     this.a.serial = this.a.serial.catch(() => {}).then(execute);
   }
   async refreshChoiceMarkup(item, limit = 20, replyIds) {
@@ -916,17 +963,18 @@ export class Controls {
       this.cleaning.set(item.id, pending); return pending;
     }
     if (!item.choiceQuestions?.some(q => q.options.length)) return 0;
-    const keyboard = this.buttons(item), body = this.questionText(item), signature = JSON.stringify([keyboard, body]);
+    const keyboard = this.buttons(item);
     item.choiceMarkup ||= {};
     let count = 0;
     for (const id of this.choiceMessages(item, replyIds)) {
       if (['deleted', 'missing'].includes(item.notificationMessages?.[id]?.status)) continue;
       const previous = item.choiceMarkup[id];
+      const selected = this.inbox.data.nextReplyMessageId === id && isVisible(item) && !item.answerSubmissionId;
+      const body = this.questionText(item, selected), signature = JSON.stringify([keyboard, body]);
       if (previous?.signature === signature || previous?.retryAt > this.inbox.now()) continue;
       if (count >= limit) break;
       count++;
       try {
-        const selected = this.inbox.data.nextReplyMessageId === id && isVisible(item) && !item.answerSubmissionId;
         const payload = { chat_id: this.store.data.owner.chatId, message_id: Number(id), reply_markup: {
           inline_keyboard: selected ? [...keyboard.inline_keyboard, [homeButton]] : keyboard.inline_keyboard,
           ...(item.notificationMessages?.[id]?.forceReply ? { force_reply: true } : {}) } };
